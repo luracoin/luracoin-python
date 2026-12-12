@@ -186,6 +186,15 @@ def _add_service_options(parser: argparse.ArgumentParser) -> None:
         metavar="HOST:PORT",
         help="Initial peer; repeat for multiple peers.",
     )
+    parser.add_argument(
+        "--no-discovery",
+        dest="discovery_enabled",
+        action="store_false",
+        help=(
+            "Disable peer address exchange and automatic discovery. "
+            "Only dial configured seeds. Still accept inbound connections."
+        ),
+    )
 
 
 def cli(argv: Optional[Iterable[str]] = None) -> None:
@@ -226,6 +235,7 @@ async def run_node(args) -> None:
         host=args.host,
         port=args.port,
         seed_nodes=_parse_seeds(args.seed),
+        discovery_enabled=getattr(args, "discovery_enabled", True),
     )
     rpc = RpcServer(
         node=node,
@@ -281,6 +291,7 @@ async def run_miner(args) -> None:
         address=args.address,
         port=args.port,
         seed_nodes=_parse_seeds(args.seed),
+        discovery_enabled=getattr(args, "discovery_enabled", True),
     )
     miner.node.host = args.host
     rpc = RpcServer(

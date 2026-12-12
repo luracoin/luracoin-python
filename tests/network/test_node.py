@@ -111,6 +111,45 @@ async def test_handle_peers_adds_to_discovery():
     assert ("10.0.0.6", 7777) in node.discovery.known_peers
 
 
+async def test_no_discovery_ignores_peer_exchange_but_still_syncs():
+    seed = ("10.0.0.1", 9999)
+    node = Node(seed_nodes=[seed], discovery_enabled=False)
+    peer = _make_mock_peer(*seed, height=2)
+    with patch.object(node, "_schedule_best_peer_sync") as sync:
+        await node._post_handshake(peer)
+        sync.assert_called_once_with()
+    await node.handle_message(peer, CMD_GETPEERS, b"")
+    await node.handle_message(
+        peer, CMD_PEERS, build_peers_payload([("10.0.0.5", 8888)])
+    )
+    peer.send.assert_not_awaited()
+    assert node.discovery.known_peers == {seed}
+    # Even a pre-existing, non-seed entry must not cause an outbound dial.
+    node.discovery.add_peer("10.0.0.5", 8888)
+    with patch.object(node, "connect_to_peer") as dial:
+        await node.connect_to_seeds()
+        dial.assert_awaited_once_with(*seed)
+
+
+async def test_no_discovery_never_redials_inbound_peers():
+    node = Node(seed_nodes=[], discovery_enabled=False)
+    node.running = True
+    peer = _make_mock_peer()
+    peer.inbound = True
+    with patch.object(node, "listen_to_peer"):
+        try:
+            assert await node._activate_peer(peer, peer.address)
+            assert peer.address in node.connected_addresses
+            peer.send.assert_not_awaited()
+            await node._remove_peer(peer)
+            assert not node.discovery.known_peers
+            with patch.object(node, "connect_to_peer") as dial:
+                await node.connect_to_seeds()
+                dial.assert_not_awaited()
+        finally:
+            await node.stop()
+
+
 # ---------------------------------------------------------------------------
 # handle_message: PING
 # ---------------------------------------------------------------------------

@@ -38,6 +38,30 @@ def test_seed_parser_validates_ports_and_hosts():
         _parse_seeds(["host:70000"])
 
 
+@pytest.mark.parametrize(
+    "command, runner",
+    [(["node"], run_node), (["mine", "--address", "test"], run_miner)],
+)
+async def test_no_discovery_applies_to_node_and_miner(command, runner):
+    parser = build_parser()
+    assert parser.parse_args(command).discovery_enabled is True
+    args = parser.parse_args(
+        [*command, "--no-discovery", "--seed", "seed.example:9999"]
+    )
+    with (
+        patch("luracoin.genesis.initialize_chain"),
+        patch("luracoin.wallet.is_valid_address", return_value=True),
+        patch(
+            "luracoin.cli.RpcServer", side_effect=RuntimeError("stop")
+        ) as rpc,
+        pytest.raises(RuntimeError, match="stop"),
+    ):
+        await runner(args)
+    node = rpc.call_args.kwargs["node"]
+    assert node.discovery_enabled is False
+    assert node.discovery.known_peers == {("seed.example", 9999)}
+
+
 def test_node_and_miner_expose_optional_wallet_web_options():
     parser = build_parser()
     defaults = parser.parse_args(["node"])

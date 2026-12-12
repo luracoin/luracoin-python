@@ -72,6 +72,7 @@ class Node:
         max_peers: int = None,
         ping_interval: int = None,
         max_inbound_peers: int = None,
+        discovery_enabled: bool = True,
     ):
         self.host = host
         self.port = Config.PORT if port is None else port
@@ -87,6 +88,7 @@ class Node:
             Config.PING_INTERVAL if ping_interval is None else ping_interval
         )
         seeds = Config.SEED_NODES if seed_nodes is None else seed_nodes
+        self.discovery_enabled = discovery_enabled
         self.discovery = PeerDiscovery(
             seed_nodes=seeds,
             max_peers=self.max_peers,
@@ -408,7 +410,8 @@ class Node:
         self._sync_queues[peer] = asyncio.Queue(
             maxsize=max(1, Config.SYNC_BATCH_SIZE * 2)
         )
-        self.discovery.add_peer(*addr)
+        if self.discovery_enabled:
+            self.discovery.add_peer(*addr)
         reader_task = asyncio.create_task(
             self.listen_to_peer(peer),
             name=f"luracoin-peer-{addr[0]}:{addr[1]}",
@@ -446,7 +449,8 @@ class Node:
 
     async def _post_handshake(self, peer: PeerConnection) -> None:
         """Discover peers, schedule sync, and replay pending transactions."""
-        await peer.send(CMD_GETPEERS)
+        if self.discovery_enabled:
+            await peer.send(CMD_GETPEERS)
         if self.block_sync.needs_sync(peer.version_info["height"]):
             scheduled = self._schedule_best_peer_sync()
             if scheduled and self.on_sync_needed:
@@ -559,6 +563,11 @@ class Node:
             self.connected_addresses
         )
         for host, port in to_connect:
+            if (
+                not self.discovery_enabled
+                and (host, port) not in self.discovery.seed_addresses
+            ):
+                continue
             if len(self.peers) + len(self._pending_outbound) >= self.max_peers:
                 break
             if self._sync_cooldown_active((host, port)):
@@ -588,6 +597,8 @@ class Node:
         self, peer: PeerConnection, command: bytes, payload: bytes
     ) -> None:
         """Dispatch a fully framed and structurally validated message."""
+        if not self.discovery_enabled and command in (CMD_GETPEERS, CMD_PEERS):
+            return
         if command == CMD_GETPEERS:
             response = self.discovery.build_peers_response()
             await peer.send(CMD_PEERS, response)

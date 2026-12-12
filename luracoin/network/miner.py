@@ -34,12 +34,17 @@ class MiningNode:
     """
 
     def __init__(
-        self, address: str, port: int = None, seed_nodes: list = None
+        self,
+        address: str,
+        port: int = None,
+        seed_nodes: list = None,
+        discovery_enabled: bool = True,
     ):
         self.address = address
         self.node = Node(
             port=Config.PORT if port is None else port,
             seed_nodes=seed_nodes,
+            discovery_enabled=discovery_enabled,
         )
         self._stop_mining_event = threading.Event()
         self._running = False
