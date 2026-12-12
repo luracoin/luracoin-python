@@ -4,7 +4,6 @@ import pytest
 from unittest.mock import AsyncMock, MagicMock, patch
 from luracoin.network.miner import MiningNode
 from luracoin.blocks import Block
-from luracoin.config import Config
 from luracoin.genesis import initialize_chain
 from luracoin.helpers import mining_reward
 from tests.constants import WALLET_1
@@ -264,3 +263,132 @@ def test_node_handle_block_no_callback_on_reject():
     accepted = node._handle_block(b"garbage")
     assert accepted is False
     assert len(callback_called) == 0
+
+
+def test_mining_node_forwards_pairing_options() -> None:
+    context = MagicMock()
+    with patch("luracoin.network.miner.Node") as node:
+        MiningNode(
+            address=WALLET_1["address"],
+            port=19999,
+            seed_nodes=[],
+            discovery_enabled=False,
+            host="127.0.0.1",
+            peer_tls=context,
+            listen=True,
+        )
+        node.assert_called_once_with(
+            port=19999,
+            seed_nodes=[],
+            discovery_enabled=False,
+            host="127.0.0.1",
+            peer_tls=context,
+            listen=True,
+        )
+
+
+async def test_paused_start_keeps_network_online() -> None:
+    with patch("luracoin.network.miner.Node") as node:
+        miner = MiningNode(
+            address=WALLET_1["address"], seed_nodes=[], paused=True
+        )
+    online = asyncio.Event()
+    miner.node.start = AsyncMock(side_effect=online.set)
+    miner.node.stop = AsyncMock()
+    miner.node.discovery.seed_nodes = []
+    miner.node.ready = True
+    block = MagicMock()
+
+    async def finish(_block: Block) -> None:
+        await miner.stop()
+
+    miner.node.broadcast_block = AsyncMock(side_effect=finish)
+    with (
+        patch("luracoin.network.miner.initialize_chain"),
+        patch.object(
+            miner, "_build_block_template", return_value=block
+        ) as build,
+    ):
+        task = asyncio.create_task(miner.start())
+        await asyncio.wait_for(online.wait(), 1)
+        assert miner.paused
+        assert not miner._can_mine()
+        build.assert_not_called()
+        miner.node.stop.assert_not_awaited()
+        miner.node.on_new_block()
+        miner.resume()
+        miner.resume()
+        assert not miner.paused
+        await asyncio.wait_for(task, 2)
+    build.assert_called_once()
+    block.save.assert_called_once()
+    miner.node.broadcast_block.assert_awaited_once_with(block)
+    node.return_value.stop.assert_awaited_once()
+
+
+async def test_pause_interrupts_in_flight_proof_of_work() -> None:
+    with patch("luracoin.network.miner.Node"):
+        miner = MiningNode(address=WALLET_1["address"], seed_nodes=[])
+    loop = asyncio.get_running_loop()
+    started = asyncio.Event()
+    release = threading.Event()
+    block = MagicMock()
+
+    def keep_hashing() -> bool:
+        if block.nonce == 0:
+            loop.call_soon_threadsafe(started.set)
+            assert release.wait(2)
+        # Bound the worker even if interruption regresses.
+        return block.nonce >= 1001
+
+    block.is_valid_proof.side_effect = keep_hashing
+    nonce = loop.run_in_executor(None, miner._mine_block, block)
+    try:
+        await asyncio.wait_for(started.wait(), 1)
+        miner.pause()
+        miner.pause()
+    finally:
+        release.set()
+    assert await asyncio.wait_for(nonce, 2) == -1
+    assert miner.paused
+    block.save.assert_not_called()
+
+
+async def test_pause_resume_discards_racing_valid_nonce() -> None:
+    with patch("luracoin.network.miner.Node"):
+        miner = MiningNode(address=WALLET_1["address"], seed_nodes=[])
+    miner.node.discovery.seed_nodes = []
+    miner.node.ready = True
+    miner._running = True
+    stale, fresh = MagicMock(), MagicMock()
+    loop = asyncio.get_running_loop()
+    started = asyncio.Event()
+    release = threading.Event()
+
+    def racing_proof() -> bool:
+        loop.call_soon_threadsafe(started.set)
+        assert release.wait(2)
+        return True
+
+    async def finish(_block: Block) -> None:
+        miner._running = False
+
+    stale.is_valid_proof.side_effect = racing_proof
+    fresh.is_valid_proof.return_value = True
+    miner.node.broadcast_block = AsyncMock(side_effect=finish)
+    with patch.object(
+        miner, "_build_block_template", side_effect=[stale, fresh]
+    ):
+        task = asyncio.create_task(miner._mining_loop())
+        try:
+            await asyncio.wait_for(started.wait(), 1)
+            miner.pause()
+            miner.resume()
+            assert not miner.paused
+        finally:
+            release.set()
+        await asyncio.wait_for(task, 2)
+
+    stale.save.assert_not_called()
+    fresh.save.assert_called_once()
+    miner.node.broadcast_block.assert_awaited_once_with(fresh)

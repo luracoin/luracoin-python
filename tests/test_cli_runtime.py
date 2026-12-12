@@ -380,3 +380,91 @@ def restore_config():
     yield
     for name, value in previous.items():
         setattr(Config, name, value)
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        ["--network", "testnet"],
+        ["--host", "0.0.0.0"],
+        ["--explorer-host", "0.0.0.0"],
+        ["--seed", "seed.example:9999"],
+        [],
+    ],
+)
+async def test_private_miner_rejects_unsafe_options(extra, monkeypatch):
+    monkeypatch.setenv("LURACOIN_MINING_CONTROL", "1")
+    args = build_parser().parse_args(
+        [
+            "mine",
+            "--address",
+            "test",
+            "--network",
+            "mainnet",
+            "--host",
+            "127.0.0.1",
+            *(["--no-discovery"] if extra else []),
+            *extra,
+        ]
+    )
+    monkeypatch.setattr(Config, "NETWORK", args.network)
+    monkeypatch.setattr(
+        Config, "CHAIN_ID", Config.NETWORK_CHAIN_IDS[args.network]
+    )
+    with (
+        patch("luracoin.wallet.is_valid_address", return_value=True),
+        patch("luracoin.network.miner.MiningNode") as construct,
+        pytest.raises(SystemExit, match="Private mining"),
+    ):
+        await run_miner(args)
+    construct.assert_not_called()
+
+
+async def test_private_miner_loads_pairing_and_paused_marker(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setenv("LURACOIN_PEER_TLS_DIR", str(tmp_path))
+    monkeypatch.setenv("LURACOIN_MINING_CONTROL", "1")
+    monkeypatch.setattr(Config, "NETWORK", "mainnet")
+    monkeypatch.setattr(Config, "CHAIN_ID", 0)
+    args = build_parser().parse_args(
+        [
+            "mine",
+            "--address",
+            "test",
+            "--network",
+            "mainnet",
+            "--host",
+            "127.0.0.1",
+            "--no-discovery",
+            "--no-explorer-api",
+        ]
+    )
+    miner = SimpleNamespace(
+        node=SimpleNamespace(running=True), start=AsyncMock(), stop=AsyncMock()
+    )
+    service = SimpleNamespace(
+        paused_on_start=lambda: True, start=AsyncMock(), stop=AsyncMock()
+    )
+    with (
+        patch("luracoin.wallet.is_valid_address", return_value=True),
+        patch("luracoin.pairing.server_context") as tls,
+        patch(
+            "luracoin.network.miner.MiningNode", return_value=miner
+        ) as construct,
+        patch("luracoin.control.MiningControl", return_value=service),
+        patch("luracoin.cli.RpcServer", return_value=AsyncMock()),
+        patch(
+            "luracoin.cli._install_signal_handlers",
+            side_effect=lambda event: event.set(),
+        ),
+        patch("luracoin.cli._print_service_ready") as ready,
+    ):
+        await run_miner(args)
+    tls.assert_called_once_with(tmp_path)
+    assert construct.call_args.kwargs["host"] == "127.0.0.1"
+    assert construct.call_args.kwargs["paused"] is True
+    assert construct.call_args.kwargs["peer_tls"] is tls.return_value
+    assert ready.call_args.kwargs["mining"] is False
+    service.start.assert_awaited_once_with(miner)
+    service.stop.assert_awaited_once_with()

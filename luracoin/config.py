@@ -149,6 +149,7 @@ class Config:
 
     REDIS_HOST = os.environ.get("LURACOIN_REDIS_HOST", "localhost")
     REDIS_PORT = int(os.environ.get("LURACOIN_REDIS_PORT", "6379"))
+    REDIS_SOCKET = os.environ.get("LURACOIN_REDIS_SOCKET")
     REDIS_DB = int(
         os.environ.get("LURACOIN_REDIS_DB", str(NETWORK_REDIS_DB[NETWORK]))
     )
@@ -221,6 +222,19 @@ class Config:
             cls.REDIS_DB = cls.NETWORK_REDIS_DB[selected]
         if "LURACOIN_EXPLORER_PORT" not in os.environ:
             cls.EXPLORER_API_PORT = cls.NETWORK_EXPLORER_PORTS[selected]
+
+    @classmethod
+    def redis_options(cls) -> dict:
+        """Use exactly one transport and the active network's mempool DB."""
+        if cls.REDIS_SOCKET is not None:
+            if not os.path.isabs(cls.REDIS_SOCKET):
+                raise ValueError("LURACOIN_REDIS_SOCKET must be absolute")
+            return {"unix_socket_path": cls.REDIS_SOCKET, "db": cls.REDIS_DB}
+        return {
+            "host": cls.REDIS_HOST,
+            "port": cls.REDIS_PORT,
+            "db": cls.REDIS_DB,
+        }
 
     @classmethod
     def ensure_data_dirs(cls) -> None:

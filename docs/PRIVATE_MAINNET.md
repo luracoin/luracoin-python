@@ -112,3 +112,64 @@ the dedicated Redis persistence files with Redis stopped. Restore the same
 software and ownership on the destination, retain the loopback bind and compare the
 last block ID before resuming with only one active miner. Keep the old node
 stopped. Never merge divergent block directories.
+
+## Pairing one desktop validator with the miner
+
+A two-device installation has **one** miner. Luracoin does not resolve
+competing forks. The Mac only validates the chain and relays transactions.
+Keep the systemd loopback restrictions and use an authenticated SSH
+connection over the tailnet. Do not publish a peer address or add a seed
+to the miner. The desktop uses an outbound SSH stream to loopback port
+9999 and mutual TLS 1.3 inside that stream. Its peer, RPC and Valkey
+endpoints are private Unix sockets. Closing the wallet stops all three.
+
+Generate each identity on the device that owns it. In a new private
+directory, run this with OpenSSL 3. On the miner set
+`name=lura-miner.internal` and `role=serverAuth`. On the Mac set
+`name=lura-mac.internal` and `role=clientAuth`.
+
+```sh
+umask 077
+openssl req -new -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 \
+  -nodes -days 3650 -subj "/CN=$name" -addext "subjectAltName=DNS:$name" \
+  -addext 'basicConstraints=critical,CA:FALSE' \
+  -addext 'keyUsage=critical,digitalSignature' \
+  -addext "extendedKeyUsage=$role" -keyout identity.key -out identity.crt
+case "$role" in serverAuth) purpose=sslserver ;; clientAuth) purpose=sslclient ;; *) exit 1 ;; esac
+openssl verify -trusted identity.crt -check_ss_sig -x509_strict \
+  -purpose "$purpose" -verify_hostname "$name" identity.crt
+```
+
+Exchange only the two public certificates via
+an authenticated channel, storing the other certificate as `peer.crt`.
+Check fingerprints out of band. Keep each `identity.key` local, mode 0600.
+Use a root-controlled miner directory readable by the service user, e.g.
+`/etc/luracoin/pairing`, and make that user the owner of the miner key.
+The Mac also needs the existing public genesis manifest as `genesis.json`
+in its pairing directory. Rotate the pins before certificate expiry or
+immediately after losing either device.
+
+Add these values to the miner's service environment and restart it once.
+
+```ini
+LURACOIN_PEER_TLS_DIR=/etc/luracoin/pairing
+LURACOIN_MINING_CONTROL=1
+```
+
+The service requires mainnet, loopback, no seeds and `--no-discovery`.
+The control socket `/var/lib/luracoin/mining.sock` is mode 0600 inside a
+0700 directory owned by the miner. No HTTP control route is added.
+The desktop's SSH account needs permission to invoke the following
+fixed command as the service user. Restrict any new sudo rule to the
+three commands with the exact deployed genesis ID.
+
+```sh
+sudo -n -u luracoin /opt/luracoin/venv/bin/python -I -m luracoin.control status "$LURACOIN_GENESIS_ID"
+```
+
+Replace `status` with `pause` or `resume` for a deliberate state change.
+Pausing interrupts proof of work and keeps validation and queries online.
+The pause survives restarts through `/var/lib/luracoin/mining.paused`.
+Preserve that file if present when migrating. Never copy the live socket.
+After a move check the SSH host key, certificate identities, genesis,
+tip and pause state before resuming the sole miner.

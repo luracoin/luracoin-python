@@ -7,8 +7,10 @@ import asyncio
 import contextlib
 import json
 import logging
+import os
 import signal
 import sys
+from pathlib import Path
 from typing import Iterable, Optional
 
 from luracoin import __version__
@@ -281,19 +283,54 @@ async def run_node(args) -> None:
 
 
 async def run_miner(args) -> None:
+    from luracoin.control import MiningControl
     from luracoin.network.miner import MiningNode
+    from luracoin.pairing import server_context
     from luracoin.wallet import is_valid_address
 
     if not is_valid_address(args.address):
         raise SystemExit("Invalid Luracoin reward address.")
 
+    tls_dir = os.environ.get("LURACOIN_PEER_TLS_DIR")
+    control_flag = os.environ.get("LURACOIN_MINING_CONTROL", "0")
+    if control_flag not in {"0", "1"}:
+        raise SystemExit("LURACOIN_MINING_CONTROL must be 0 or 1")
+    discovery = getattr(args, "discovery_enabled", True)
+    if tls_dir is not None or control_flag == "1":
+        loopback = {"127.0.0.1", "::1"}
+        if (
+            Config.NETWORK != "mainnet"
+            or Config.CHAIN_ID != 0
+            or args.host not in loopback
+            or args.rpc_host not in loopback
+            or (
+                getattr(args, "explorer_api", False)
+                and args.explorer_host not in loopback
+            )
+            or (
+                getattr(args, "wallet_dir", None)
+                and args.wallet_host not in loopback
+            )
+            or discovery
+            or args.seed
+        ):
+            raise SystemExit(
+                "Private mining requires mainnet, loopback interfaces, "
+                "--no-discovery and no seeds"
+            )
+        if tls_dir is not None and not tls_dir.strip():
+            raise SystemExit("LURACOIN_PEER_TLS_DIR cannot be empty")
+    control = MiningControl() if control_flag == "1" else None
+    paused = control.paused_on_start() if control else False
     miner = MiningNode(
         address=args.address,
+        host=args.host,
         port=args.port,
         seed_nodes=_parse_seeds(args.seed),
-        discovery_enabled=getattr(args, "discovery_enabled", True),
+        discovery_enabled=discovery,
+        peer_tls=server_context(Path(tls_dir)) if tls_dir else None,
+        paused=paused,
     )
-    miner.node.host = args.host
     rpc = RpcServer(
         node=miner.node,
         host=args.rpc_host,
@@ -310,6 +347,8 @@ async def run_miner(args) -> None:
             await asyncio.sleep(0)
         if mining_task.done():
             await mining_task
+        if control is not None:
+            await control.start(miner)
         await rpc.start()
         if wallet_web is not None:
             await wallet_web.start()
@@ -320,11 +359,11 @@ async def run_miner(args) -> None:
                 rpc,
                 wallet_web=wallet_web,
                 explorer_api=explorer_api,
-                mining=True,
+                mining=not paused,
             )
         else:
             _print_service_ready(
-                miner.node, rpc, wallet_web=wallet_web, mining=True
+                miner.node, rpc, wallet_web=wallet_web, mining=not paused
             )
         done, _ = await asyncio.wait(
             {mining_task, stop_task}, return_when=asyncio.FIRST_COMPLETED
@@ -335,23 +374,18 @@ async def run_miner(args) -> None:
         stop_task.cancel()
         if not mining_task.done():
             mining_task.cancel()
-        try:
+        async with contextlib.AsyncExitStack() as cleanup:
+            cleanup.push_async_callback(
+                asyncio.gather, mining_task, stop_task, return_exceptions=True
+            )
+            cleanup.push_async_callback(miner.stop)
+            cleanup.push_async_callback(rpc.stop)
+            if wallet_web is not None:
+                cleanup.push_async_callback(wallet_web.stop)
             if explorer_api is not None:
-                await explorer_api.stop()
-        finally:
-            try:
-                if wallet_web is not None:
-                    await wallet_web.stop()
-            finally:
-                try:
-                    await rpc.stop()
-                finally:
-                    try:
-                        await miner.stop()
-                    finally:
-                        await asyncio.gather(
-                            mining_task, stop_task, return_exceptions=True
-                        )
+                cleanup.push_async_callback(explorer_api.stop)
+            if control is not None:
+                cleanup.push_async_callback(control.stop)
 
 
 def _install_signal_handlers(stop_event: asyncio.Event) -> None:

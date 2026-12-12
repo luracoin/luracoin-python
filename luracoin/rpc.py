@@ -497,11 +497,7 @@ def _mempool_account_view(address: str, account: dict) -> dict:
     balance = int(account["balance"])
     nonce = int(account["nonce"])
     transactions = []
-    client = redis.Redis(
-        host=Config.REDIS_HOST,
-        port=Config.REDIS_PORT,
-        db=Config.REDIS_DB,
-    )
+    client = redis.Redis(**Config.redis_options())
     try:
         for pending_nonce in range(
             nonce + 1, nonce + Config.MAX_TX_PER_BLOCK + 1

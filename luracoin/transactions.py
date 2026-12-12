@@ -275,9 +275,7 @@ class Transaction:
         if self.is_coinbase:
             return False
 
-        redis_client = redis.Redis(
-            host=Config.REDIS_HOST, port=Config.REDIS_PORT, db=Config.REDIS_DB
-        )
+        redis_client = redis.Redis(**Config.redis_options())
         from luracoin.chain import Chain
 
         account = Chain().get_account(self.from_address)

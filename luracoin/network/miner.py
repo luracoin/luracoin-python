@@ -7,6 +7,7 @@ When a new block arrives from a peer, mining is interrupted and restarted.
 
 import asyncio
 import logging
+import ssl
 import threading
 import time
 
@@ -39,15 +40,41 @@ class MiningNode:
         port: int = None,
         seed_nodes: list = None,
         discovery_enabled: bool = True,
+        peer_tls: ssl.SSLContext | None = None,
+        host: str = "0.0.0.0",
+        listen: bool = True,
+        paused: bool = False,
     ):
         self.address = address
         self.node = Node(
             port=Config.PORT if port is None else port,
             seed_nodes=seed_nodes,
             discovery_enabled=discovery_enabled,
+            peer_tls=peer_tls,
+            host=host,
+            listen=listen,
         )
         self._stop_mining_event = threading.Event()
         self._running = False
+        self._paused = paused
+        if paused:
+            self._stop_mining_event.set()
+
+    @property
+    def paused(self) -> bool:
+        """Whether the operator has paused local proof of work."""
+        return self._paused
+
+    def pause(self) -> None:
+        """Interrupt the active template while keeping the node online."""
+        self._paused = True
+        self._stop_mining_event.set()
+
+    def resume(self) -> None:
+        """Allow the next eligible template to run on the node event loop."""
+        # Only the mining loop clears the interrupt, after the previous
+        # worker returned. A rapid resume must never revive its nonce.
+        self._paused = False
 
     async def start(self) -> None:
         """Initialize chain, start P2P, and begin mining."""
@@ -87,6 +114,8 @@ class MiningNode:
         self._stop_mining_event.set()
 
     def _can_mine(self) -> bool:
+        if self.paused:
+            return False
         # Local readiness alone permits an isolated genesis. A configured
         # miner must first observe the network it intends to extend.
         if self.node.discovery.seed_nodes and not self.node.has_connected_seed:

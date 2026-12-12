@@ -91,11 +91,7 @@ class Block(Chain):
         return block
 
     def select_transactions(self) -> "Block":
-        redis_client = redis.Redis(
-            host=Config.REDIS_HOST,
-            port=Config.REDIS_PORT,
-            db=Config.REDIS_DB,
-        )
+        redis_client = redis.Redis(**Config.redis_options())
         transactions = []
         seen_ids = set()
         for key in redis_client.keys():
@@ -178,11 +174,7 @@ class Block(Chain):
     def clean_mempool(self) -> None:
         """Remove included transactions from the configured Redis mempool."""
         try:
-            redis_client = redis.Redis(
-                host=Config.REDIS_HOST,
-                port=Config.REDIS_PORT,
-                db=Config.REDIS_DB,
-            )
+            redis_client = redis.Redis(**Config.redis_options())
             for txn in self.txns:
                 if not txn.is_coinbase:
                     redis_client.delete(txn.id, txn.mempool_nonce_key)

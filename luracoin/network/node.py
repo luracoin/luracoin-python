@@ -6,6 +6,7 @@ import contextlib
 import ipaddress
 import logging
 import secrets
+import ssl
 import time
 from collections import deque
 
@@ -42,6 +43,21 @@ from luracoin.network.sync import BlockSync
 
 log = logging.getLogger(__name__)
 
+_PAIRED_MINER = ("127.0.0.1", 9999)
+_CLIENT_PORT = 19999
+_TLS_TIMEOUT = 5.0
+
+
+def _require_peer_tls(context: ssl.SSLContext | None, *, client: bool) -> None:
+    protocol = ssl.PROTOCOL_TLS_CLIENT if client else ssl.PROTOCOL_TLS_SERVER
+    if (
+        not isinstance(context, ssl.SSLContext)
+        or context.protocol != protocol
+        or context.verify_mode != ssl.CERT_REQUIRED
+        or (client and not context.check_hostname)
+    ):
+        raise ValueError("Paired peers require mutual TLS with verification")
+
 
 _MEMPOOL_EVICT_PENDING_SCRIPT = """
 local claimed = redis.call('GET', KEYS[1])
@@ -73,7 +89,48 @@ class Node:
         ping_interval: int = None,
         max_inbound_peers: int = None,
         discovery_enabled: bool = True,
+        peer_socket: str | None = None,
+        peer_tls: ssl.SSLContext | None = None,
+        listen: bool = True,
     ):
+        seeds = list(Config.SEED_NODES if seed_nodes is None else seed_nodes)
+        client = peer_socket is not None
+        if client or peer_tls is not None:
+            _require_peer_tls(peer_tls, client=client)
+            if discovery_enabled or max_peers not in (None, 1):
+                raise ValueError("Pairing requires one peer and no discovery")
+            max_peers = 1
+            if client:
+                if (
+                    not isinstance(peer_socket, str)
+                    or not peer_socket
+                    or "\x00" in peer_socket
+                    or seeds != [_PAIRED_MINER]
+                    or port not in (None, _CLIENT_PORT)
+                ):
+                    raise ValueError("Invalid paired client configuration")
+                # VERSION carries a logical identifier, never the socket path.
+                listen = False
+                port = _CLIENT_PORT
+            else:
+                if (
+                    not listen
+                    or host not in ("127.0.0.1", "::1")
+                    or seeds
+                    or max_inbound_peers not in (None, 1)
+                ):
+                    raise ValueError("Invalid paired loopback listener")
+                max_inbound_peers = 1
+        elif not listen:
+            if seeds:
+                raise ValueError("Standalone nodes cannot use seeds")
+            discovery_enabled = False
+            max_peers = 0
+        self.listen = listen
+        self._peer_socket = peer_socket
+        self._peer_tls = peer_tls
+        if not listen:
+            max_inbound_peers = 0
         self.host = host
         self.port = Config.PORT if port is None else port
         self.chain = Chain()
@@ -87,7 +144,6 @@ class Node:
         self.ping_interval = (
             Config.PING_INTERVAL if ping_interval is None else ping_interval
         )
-        seeds = Config.SEED_NODES if seed_nodes is None else seed_nodes
         self.discovery_enabled = discovery_enabled
         self.discovery = PeerDiscovery(
             seed_nodes=seeds,
@@ -182,21 +238,38 @@ class Node:
     # ------------------------------------------------------------------
 
     async def start(self) -> None:
-        """Start accepting peers and launch the periodic keep-alive task."""
+        """Start the configured listener and peer maintenance, if enabled."""
         if self.running:
             return
-        self._server = await asyncio.start_server(
-            self._handle_inbound, self.host, self.port
-        )
+        if self.listen:
+            options = {}
+            if self._peer_tls is not None:
+                # The CLI can set the host after construction.
+                if self.host not in ("127.0.0.1", "::1"):
+                    raise ValueError("Paired listener must use loopback")
+                _require_peer_tls(self._peer_tls, client=False)
+                options = {
+                    "ssl": self._peer_tls,
+                    "ssl_handshake_timeout": _TLS_TIMEOUT,
+                }
+            self._server = await asyncio.start_server(
+                self._handle_inbound, self.host, self.port, **options
+            )
+            # Port zero is useful for isolated nodes and real socket tests.
+            sockets = self._server.sockets or []
+            if sockets:
+                self.port = sockets[0].getsockname()[1]
+                self.discovery.local_port = self.port
+            for sock in sockets:
+                self.discovery.add_local_address(sock.getsockname()[0])
+            log.info("Node listening on %s:%s", self.host, self.port)
+        elif self._peer_socket is None:
+            self.running = True
+            log.info("Standalone node, peer networking disabled")
+            return
+        else:
+            log.info("Paired client, outbound peer connection only")
         self.running = True
-
-        # Port zero is useful for isolated nodes and real socket tests.
-        sockets = self._server.sockets or []
-        if sockets:
-            self.port = sockets[0].getsockname()[1]
-            self.discovery.local_port = self.port
-        for listening_socket in sockets:
-            self.discovery.add_local_address(listening_socket.getsockname()[0])
 
         self._ping_task = asyncio.create_task(
             self._ping_loop(), name=f"luracoin-ping-{self.port}"
@@ -205,7 +278,6 @@ class Node:
             self._peer_maintenance_loop(),
             name=f"luracoin-discovery-{self.port}",
         )
-        log.info("Node listening on %s:%s", self.host, self.port)
 
     async def stop(self) -> None:
         """Stop accepting work, cancel tasks, and close every socket."""
@@ -331,6 +403,12 @@ class Node:
     async def connect_to_peer(self, host: str, port: int) -> bool:
         """Initiate an outbound connection and hand it to the dispatcher."""
         addr = (host, port)
+        if self._peer_socket is not None:
+            if addr != _PAIRED_MINER:
+                return False
+        elif not self.listen or self._peer_tls is not None:
+            # Standalone nodes and paired listeners must never dial TCP.
+            return False
         if addr in self.peers or addr in self._pending_outbound:
             return False
         if self._sync_cooldown_active(addr):
@@ -349,9 +427,17 @@ class Node:
         peer = None
         registered = False
         try:
-            reader, writer = await asyncio.wait_for(
-                asyncio.open_connection(host, port), timeout=10.0
-            )
+            if self._peer_socket is not None:
+                _require_peer_tls(self._peer_tls, client=True)
+                connection = asyncio.open_unix_connection(
+                    self._peer_socket,
+                    ssl=self._peer_tls,
+                    server_hostname="lura-miner.internal",
+                    ssl_handshake_timeout=_TLS_TIMEOUT,
+                )
+            else:
+                connection = asyncio.open_connection(host, port)
+            reader, writer = await asyncio.wait_for(connection, timeout=10.0)
             peer = PeerConnection(reader, writer, host, port, inbound=False)
             ok = await peer.handshake(
                 local_version=PROTOCOL_VERSION,
@@ -733,11 +819,7 @@ class Node:
                 await peer.send(CMD_BLOCK, block.serialize())
         elif inv_data["type"] == INV_TX:
             try:
-                client = redis.Redis(
-                    host=Config.REDIS_HOST,
-                    port=Config.REDIS_PORT,
-                    db=Config.REDIS_DB,
-                )
+                client = redis.Redis(**Config.redis_options())
                 tx_payload = client.get(inv_data["hash"].hex())
                 if tx_payload:
                     await peer.send(CMD_TX, tx_payload)
@@ -900,11 +982,7 @@ class Node:
 
         captured = []
         try:
-            client = redis.Redis(
-                host=Config.REDIS_HOST,
-                port=Config.REDIS_PORT,
-                db=Config.REDIS_DB,
-            )
+            client = redis.Redis(**Config.redis_options())
             confirmed = [
                 transaction
                 for transaction in block.txns
@@ -1018,11 +1096,7 @@ class Node:
         if not redis_evictions:
             return
         try:
-            client = redis.Redis(
-                host=Config.REDIS_HOST,
-                port=Config.REDIS_PORT,
-                db=Config.REDIS_DB,
-            )
+            client = redis.Redis(**Config.redis_options())
             for pending, payload in redis_evictions.values():
                 client.eval(
                     _MEMPOOL_EVICT_PENDING_SCRIPT,
