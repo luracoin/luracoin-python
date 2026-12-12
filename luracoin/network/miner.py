@@ -48,12 +48,15 @@ class MiningNode:
         """Initialize chain, start P2P, and begin mining."""
         initialize_chain()
 
-        # Set callback so node notifies us when a peer's block arrives
+        # Stop in-flight PoW if the template or the seed connection is lost.
         self.node.on_new_block = self._on_peer_block
         self.node.on_sync_needed = self._on_sync_needed
+        self.node.on_seed_lost = self._stop_mining_event.set
 
         await self.node.start()
         self._running = True
+        if self.node.discovery.seed_nodes:
+            log.info("Waiting for a configured seed and sync before mining")
 
         try:
             # ``start`` intentionally remains a long-running API for the CLI.
@@ -78,12 +81,19 @@ class MiningNode:
         log.info("Higher peer discovered, pausing mining until synchronized")
         self._stop_mining_event.set()
 
+    def _can_mine(self) -> bool:
+        # Local readiness alone permits an isolated genesis. A configured
+        # miner must first observe the network it intends to extend.
+        if self.node.discovery.seed_nodes and not self.node.has_connected_seed:
+            return False
+        return self.node.ready
+
     async def _mining_loop(self) -> None:
         """Main mining loop: build block, run PoW, broadcast, repeat."""
         loop = asyncio.get_event_loop()
 
         while self._running:
-            if not self.node.ready:
+            if not self._can_mine():
                 await asyncio.sleep(0.25)
                 continue
             self._stop_mining_event.clear()
@@ -97,9 +107,13 @@ class MiningNode:
             # Run PoW in thread pool (non-blocking)
             nonce = await loop.run_in_executor(None, self._mine_block, block)
 
-            if nonce == -1:
-                # Mining was interrupted by a peer's block
-                log.info("Mining interrupted, restarting with new tip")
+            # A matching nonce can race a disconnect or a higher peer.
+            if (
+                nonce == -1
+                or self._stop_mining_event.is_set()
+                or not self._can_mine()
+            ):
+                log.info("Mining interrupted, checking peers and chain tip")
                 continue
 
             # Block mined successfully

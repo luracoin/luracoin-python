@@ -100,6 +100,82 @@ def test_on_sync_needed_interrupts_stale_mining():
     assert miner._stop_mining_event.is_set()
 
 
+@pytest.mark.parametrize(
+    "seeded, peer_height, should_mine",
+    [
+        (False, None, True),  # Deliberately isolated testnet.
+        (True, None, False),  # No handshake yet.
+        (True, 1, False),  # A higher seed still needs to sync.
+        (True, 0, True),  # Bootstrap complete.
+    ],
+)
+async def test_mining_waits_for_configured_seed_and_sync(
+    seeded, peer_height, should_mine
+):
+    initialize_chain()
+    seed = ("seed.example", 9999)
+    miner = MiningNode(
+        address=WALLET_1["address"], seed_nodes=[seed] if seeded else []
+    )
+    if peer_height is not None:
+        miner.node.peers[seed] = MagicMock(
+            connected=True, version_info={"height": peer_height}
+        )
+
+    async def end_iteration(_delay):
+        miner._running = False
+
+    miner._running = True
+    with (
+        patch.object(
+            miner, "_build_block_template", return_value=None
+        ) as build,
+        patch("asyncio.sleep", side_effect=end_iteration),
+    ):
+        await miner._mining_loop()
+    assert build.call_count == int(should_mine)
+
+
+def test_unrelated_peer_does_not_replace_a_configured_seed():
+    initialize_chain()
+    miner = MiningNode(
+        address=WALLET_1["address"], seed_nodes=[("seed.example", 9999)]
+    )
+    miner.node.peers[("another.example", 9999)] = MagicMock(
+        connected=True, version_info={"height": 0}
+    )
+    assert miner.node.ready
+    assert not miner._can_mine()
+
+
+async def test_seed_lost_during_pow_prevents_isolated_block():
+    initialize_chain()
+    seed = ("seed.example", 9999)
+    miner = MiningNode(address=WALLET_1["address"], seed_nodes=[seed])
+    miner.node.peers[seed] = MagicMock(
+        connected=True, version_info={"height": 0}
+    )
+    miner._running = True
+    block = MagicMock()
+
+    async def finish_after_disconnect(*args):
+        miner.node.peers.clear()
+        miner._running = False
+        return 42
+
+    with (
+        patch.object(miner, "_build_block_template", return_value=block),
+        patch.object(miner.node, "broadcast_block"),
+        patch.object(
+            asyncio.get_running_loop(),
+            "run_in_executor",
+            new=finish_after_disconnect,
+        ),
+    ):
+        await asyncio.wait_for(miner._mining_loop(), timeout=1)
+    block.save.assert_not_called()
+
+
 # ---------------------------------------------------------------------------
 # stop()
 # ---------------------------------------------------------------------------

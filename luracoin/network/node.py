@@ -126,10 +126,19 @@ class Node:
         self._pending_relay_cursors: dict = {}
         self.on_new_block = None
         self.on_sync_needed = None
+        self.on_seed_lost = None
 
     @property
     def connected_addresses(self) -> set:
         return set(self.peers.keys())
+
+    @property
+    def has_connected_seed(self) -> bool:
+        """Only compatible, handshaken peers enter the active peer map."""
+        return any(
+            addr in self.discovery.seed_addresses and peer.connected
+            for addr, peer in self.peers.items()
+        )
 
     @property
     def best_peer_height(self) -> int:
@@ -352,7 +361,9 @@ class Node:
             registered = await self._activate_peer(peer, addr)
             return registered
         except (OSError, asyncio.TimeoutError, ConnectionError):
-            self.discovery.remove_peer(host, port)
+            # Retry configured seeds on the next maintenance cycle.
+            if addr not in self.discovery.seed_addresses:
+                self.discovery.remove_peer(host, port)
             return False
         finally:
             self._pending_outbound.discard(addr)
@@ -1255,7 +1266,16 @@ class Node:
         for addr in addresses:
             if self.peers.get(addr) is peer:
                 self.peers.pop(addr, None)
-            if forget:
+                if (
+                    addr in self.discovery.seed_addresses
+                    and self.on_seed_lost
+                    and not self.has_connected_seed
+                ):
+                    try:
+                        self.on_seed_lost()
+                    except Exception:
+                        log.exception("Seed-disconnect callback failed")
+            if forget and addr not in self.discovery.seed_addresses:
                 self.discovery.remove_peer(*addr)
 
         current = asyncio.current_task()

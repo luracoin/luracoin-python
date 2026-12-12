@@ -119,7 +119,12 @@ class Block(Chain):
             key=lambda transaction: (-transaction.fee, transaction.id)
         )
 
-        max_size = max_block_size(self.height or 0) - BLOCK_HEADER_SIZE
+        # The miner prepends the mandatory coinbase after fee selection.
+        max_size = (
+            max_block_size(self.height or 0)
+            - BLOCK_HEADER_SIZE
+            - Config.TRANSACTION_LENGTH
+        )
         selected = []
         current_size = 0
         accounts: Dict[str, dict] = {}

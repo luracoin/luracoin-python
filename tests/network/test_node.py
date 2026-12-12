@@ -422,6 +422,34 @@ async def test_connect_to_peer_connection_refused():
     assert result is False
 
 
+async def test_unreachable_seed_is_retried_but_discovered_peer_is_forgotten():
+    seed = ("seed.example", 9999)
+    node = Node(port=19999, seed_nodes=[seed])
+    node.discovery.add_peer("10.0.0.2", 9999)
+    with patch(
+        "asyncio.open_connection", side_effect=ConnectionRefusedError
+    ) as dial:
+        await node.connect_to_seeds()
+        assert dial.await_count == 2
+        dial.reset_mock()
+        await node.connect_to_seeds()
+        dial.assert_awaited_once_with(*seed)
+
+
+async def test_losing_last_seed_interrupts_mining_and_keeps_retry_candidates():
+    seeds = [("a.example", 9999), ("b.example", 9999)]
+    node = Node(port=19999, seed_nodes=seeds)
+    node.on_seed_lost = MagicMock()
+    first, last = [_make_mock_peer(*seed) for seed in seeds]
+    node.peers = {first.address: first, last.address: last}
+    await node._remove_peer(first, forget=True)
+    node.on_seed_lost.assert_not_called()
+    await node._remove_peer(last, forget=True)
+    node.on_seed_lost.assert_called_once_with()
+    assert not node.peers
+    assert set(node.discovery.get_peers_to_connect(set())) == set(seeds)
+
+
 # ---------------------------------------------------------------------------
 # ping_peers
 # ---------------------------------------------------------------------------

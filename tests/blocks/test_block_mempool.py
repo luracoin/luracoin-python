@@ -1,8 +1,10 @@
 from binascii import unhexlify
 from unittest.mock import patch, MagicMock
 
-from luracoin.blocks import Block
-from luracoin.chain import Chain
+from luracoin.blocks import BLOCK_HEADER_SIZE, Block
+from luracoin.chain import Chain, max_block_size
+from luracoin.genesis import initialize_chain
+from luracoin.network.miner import MiningNode
 from luracoin.transactions import Transaction
 from luracoin.config import Config
 from tests.constants import WALLET_1, WALLET_2, WALLET_3
@@ -56,11 +58,9 @@ def test_select_transactions_sorts_by_fee_descending():
     assert block.txns[2].fee == 100
 
 
-def test_select_transactions_respects_max_block_size():
-    """select_transactions should not exceed max block size."""
-    # At height 0, max_block_size = 10_000, header = 118
-    # Available = 10_000 - 118 = 9_882 bytes
-    # Each tx = 213 bytes => max ~46 txns
+def test_select_transactions_reserves_room_for_coinbase(monkeypatch):
+    """A full mempool must still yield a valid, maximally filled template."""
+    initialize_chain()
     Chain().set_account(
         WALLET_1["address"], {"balance": 1_000_000, "nonce": 0}
     )
@@ -76,14 +76,16 @@ def test_select_transactions_respects_max_block_size():
     mock_redis.get.side_effect = serialized_txns
 
     with patch("luracoin.blocks.redis.Redis", return_value=mock_redis):
-        block = Block(height=0, miner=WALLET_1["address"])
-        block.select_transactions()
+        miner = MiningNode(address=WALLET_2["address"], seed_nodes=[])
+        block = miner._build_block_template()
 
-    # Should have selected fewer than 50 txns due to size limit
-    assert len(block.txns) < 50
-    total_size = len(block.txns) * Config.TRANSACTION_LENGTH
-    from luracoin.chain import max_block_size
-    assert total_size <= max_block_size(0) - 118
+    limit = max_block_size(block.height)
+    capacity = (limit - BLOCK_HEADER_SIZE) // Config.TRANSACTION_LENGTH
+    assert block.txns[0].is_coinbase
+    assert len(block.txns) == capacity
+    assert len(block.serialize()) <= limit
+    monkeypatch.setattr(Block, "is_valid_proof", lambda self: True)
+    assert block.validate(raise_exception=True)
 
 
 def test_select_transactions_empty_mempool():

@@ -23,8 +23,10 @@ class PeerDiscovery:
         self.known_peers: set = set()
         self.local_addresses = {"127.0.0.1"}
 
-        for host, port in seed_nodes:
+        for host, port in self.seed_nodes:
             self.add_peer(host, port)
+        # Capture normalized endpoints before peers can add learned addresses.
+        self.seed_addresses = frozenset(self.known_peers)
 
     def add_peer(self, host: str, port: int) -> bool:
         """
