@@ -176,6 +176,26 @@ async def test_seed_lost_during_pow_prevents_isolated_block():
     block.save.assert_not_called()
 
 
+async def test_mined_block_is_logged_once(caplog, capsys):
+    initialize_chain()
+    miner = MiningNode(address=WALLET_1["address"], seed_nodes=[])
+    miner._running = True
+    block = MagicMock(height=1, nonce=72)
+
+    async def finish(_block):
+        miner._running = False
+
+    with (
+        patch.object(miner, "_build_block_template", return_value=block),
+        patch.object(miner, "_mine_block", return_value=block.nonce),
+        patch.object(miner.node, "broadcast_block", side_effect=finish),
+        caplog.at_level("INFO", logger="luracoin.network.miner"),
+    ):
+        await asyncio.wait_for(miner._mining_loop(), timeout=1)
+    assert caplog.messages.count("Mined block 1 | nonce: 72") == 1
+    assert "Mined block" not in capsys.readouterr().out
+
+
 # ---------------------------------------------------------------------------
 # stop()
 # ---------------------------------------------------------------------------

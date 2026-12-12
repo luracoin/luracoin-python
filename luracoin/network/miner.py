@@ -130,8 +130,7 @@ class MiningNode:
                 # the long-running miner down.
                 log.info("Discarding stale mined block %s", block.height)
                 continue
-            log.info(f"Mined block {block.height} | nonce: {block.nonce}")
-            print(f"Mined block {block.height} | nonce: {block.nonce}")
+            log.info("Mined block %s | nonce: %s", block.height, block.nonce)
 
             # Broadcast to peers
             await self.node.broadcast_block(block)
