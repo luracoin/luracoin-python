@@ -1,0 +1,18 @@
+[Unit]
+Description=Sign local public block summaries (no Internet access)
+After=luracoin.service
+StartLimitIntervalSec=0
+
+[Service]
+User=lura-collector
+Group=lura-collector
+LoadCredential=signing.key:/etc/luracoin-explorer/signing.key
+EnvironmentFile=/etc/luracoin-explorer/genesis.env
+ReadWritePaths=/var/lib/lura-outbox
+IPAddressAllow=127.0.0.1/32
+RestrictNetworkInterfaces=lo
+ExecStartPre=/usr/bin/python3 -I -B /opt/luracoin-explorer/guard.py collector --self-check
+ExecStart=/usr/bin/python3 -I -B /opt/luracoin-explorer/guard.py collector --outbox /var/lib/lura-outbox --genesis ${GENESIS_ID} --key %d/signing.key
+
+[Install]
+WantedBy=multi-user.target

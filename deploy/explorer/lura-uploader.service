@@ -1,0 +1,18 @@
+[Unit]
+Description=Send public block summaries to the fixed Cloudflare edge
+After=network.target
+StartLimitIntervalSec=0
+
+[Service]
+User=lura-uploader
+Group=lura-uploader
+StateDirectory=lura-upload
+StateDirectoryMode=0700
+ReadOnlyPaths=/var/lib/lura-outbox
+RestrictNetworkInterfaces=~lo tailscale0
+# A root-owned drop-in supplies EDGE_A, EDGE_B and the two exact IPAddressAllow entries.
+ExecStartPre=/usr/bin/python3 -I -B /opt/luracoin-explorer/guard.py uploader --self-check
+ExecStart=/usr/bin/python3 -I -B /opt/luracoin-explorer/guard.py uploader --outbox /var/lib/lura-outbox --state /var/lib/lura-upload --edges ${EDGE_A} ${EDGE_B}
+
+[Install]
+WantedBy=multi-user.target
