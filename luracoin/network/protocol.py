@@ -11,6 +11,7 @@ Checksum: first 4 bytes of sha256d(payload).
 import struct
 import socket
 from luracoin.config import Config
+from luracoin.genesis import private_genesis_id
 from luracoin.helpers import sha256d
 
 # Command constants (12 bytes each, right-padded with \x00)
@@ -134,7 +135,7 @@ def payload_length_is_valid(command: bytes, payload_length: int) -> bool:
         return False
 
     exact_lengths = {
-        CMD_VERSION: 18,
+        CMD_VERSION: 50 if Config.NETWORK == "mainnet" else 18,
         CMD_VERACK: 0,
         CMD_GETPEERS: 0,
         CMD_GETBLOCKS: 6,
@@ -192,20 +193,28 @@ def build_version_payload(
     listening_port: int,
     chain_id: int = None,
 ) -> bytes:
-    """Build the network compatibility handshake (18 bytes).
+    """Build the network compatibility handshake.
 
     protocol_version(4B) + chain_id(4B) + height(4B) + timestamp(4B) +
     listening_port(2B). ``chain_id`` defaults to the active network so old
     Python call sites with four arguments continue to build valid messages.
+    Private mainnets also commit to their 32-byte genesis ID before VERACK.
     """
     if chain_id is None:
         chain_id = Config.CHAIN_ID
-    return struct.pack(
+    payload = struct.pack(
         "<IIIIH", version, chain_id, height, timestamp, listening_port
     )
+    if Config.NETWORK == "mainnet":
+        payload += private_genesis_id()
+    return payload
 
 
 def parse_version_payload(payload: bytes) -> dict:
+    if Config.NETWORK == "mainnet":
+        if len(payload) != 50 or payload[18:] != private_genesis_id():
+            raise ValueError("VERSION has a different private genesis")
+        payload = payload[:18]
     if len(payload) != 18:
         raise ValueError("VERSION payload must be exactly 18 bytes")
     version, chain_id, height, timestamp, port = struct.unpack(

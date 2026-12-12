@@ -28,6 +28,6 @@ not repeat the scan. This narrowly scoped compatibility is safe because the v2
 block serialization is unchanged. It must not be used to open a v1/prototype
 directory, whose files remain incompatible.
 
-There is no mainnet migration: mainnet is intentionally undefined and cannot
-initialize. There is also no reorganization/reindex command yet, so preserving
-the old directory is safer than attempting an in-place conversion.
+For a [private mainnet](PRIVATE_MAINNET.md), preserve its own manifest,
+pinned genesis ID and a consistent offline snapshot. Testnet data cannot be
+converted into mainnet data. There is no reorganization or reindex command.
