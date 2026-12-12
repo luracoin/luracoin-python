@@ -216,6 +216,7 @@ class LocalHttpTest(unittest.TestCase):
                 else:
                     with self.assertRaises(ValueError):
                         collector.read_local("status")
+                self.assertTrue(reply.closed)
                 ctor.assert_called_once_with("127.0.0.1", 8000, timeout=5)
                 self.assertEqual(
                     conn.request.call_args_list,

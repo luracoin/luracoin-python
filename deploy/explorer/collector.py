@@ -66,12 +66,12 @@ def read_local(path):
         conn.request(
             "GET", "/api/v1/" + path, headers={"Accept": "application/json"}
         )
-        response = conn.getresponse()
-        require(response.status == 200)
-        require(response.length is None or response.length <= MAX_RESPONSE)
-        raw = response.read(MAX_RESPONSE + 1)
-        require(len(raw) <= MAX_RESPONSE and response.length in (0, None))
-        return decode(raw)
+        with conn.getresponse() as response:
+            require(response.status == 200)
+            require(response.length is None or response.length <= MAX_RESPONSE)
+            raw = response.read(MAX_RESPONSE + 1)
+            require(len(raw) <= MAX_RESPONSE and response.length in (0, None))
+            return decode(raw)
     finally:
         conn.close()
 
