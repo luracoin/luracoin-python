@@ -70,3 +70,13 @@ data/
 *.seed
 rpc.token
 wallet.dat
+
+# Private deployment files and per-device pairing material
+.tailscale-wallet.json
+MIGRATION_INSTRUCTIONS.md
+genesis.json
+node.env
+*.crt
+*.pem
+pairing/
+*.sock

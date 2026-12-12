@@ -232,6 +232,16 @@ async def run_node(args) -> None:
     from luracoin.genesis import initialize_chain
     from luracoin.network.node import Node
 
+    # A miner's environment must never silently become a plain P2P listener
+    # when the service command is changed to "node".
+    if (
+        "LURACOIN_PEER_TLS_DIR" in os.environ
+        or os.environ.get("LURACOIN_MINING_CONTROL", "0") != "0"
+    ):
+        raise SystemExit(
+            "Private miner TLS and mining control require the mine command"
+        )
+
     initialize_chain()
     node = Node(
         host=args.host,
@@ -298,6 +308,19 @@ async def run_miner(args) -> None:
     discovery = getattr(args, "discovery_enabled", True)
     if tls_dir is not None or control_flag == "1":
         loopback = {"127.0.0.1", "::1"}
+        # Redis carries pending transactions. Private services may use a
+        # local Unix socket or loopback, including the default localhost.
+        try:
+            redis_host = Config.redis_options().get("host")
+        except ValueError as exc:
+            raise SystemExit(str(exc)) from None
+        if redis_host not in loopback and redis_host not in (
+            None,
+            "localhost",
+        ):
+            raise SystemExit(
+                "Private mining requires Redis on loopback or a Unix socket"
+            )
         if (
             Config.NETWORK != "mainnet"
             or Config.CHAIN_ID != 0

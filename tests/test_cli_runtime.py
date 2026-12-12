@@ -170,8 +170,39 @@ async def test_miner_rejects_invalid_reward_address_before_starting():
         await run_miner(SimpleNamespace(address="not-an-address"))
 
 
+@pytest.mark.parametrize(
+    "name,value",
+    [
+        ("LURACOIN_PEER_TLS_DIR", "/example/pairing"),
+        ("LURACOIN_PEER_TLS_DIR", ""),
+        ("LURACOIN_MINING_CONTROL", "1"),
+        ("LURACOIN_MINING_CONTROL", "invalid"),
+    ],
+)
+async def test_node_rejects_miner_environment_before_startup(
+    monkeypatch, name, value
+):
+    args = build_parser().parse_args(["node", "--network", "mainnet"])
+    monkeypatch.setenv(name, value)
+    with (
+        patch(
+            "luracoin.genesis.initialize_chain", side_effect=AssertionError
+        ) as initialize,
+        patch("luracoin.network.node.Node") as construct,
+        patch("luracoin.cli.RpcServer") as rpc,
+        pytest.raises(SystemExit, match="require the mine command"),
+    ):
+        await run_node(args)
+    initialize.assert_not_called()
+    construct.assert_not_called()
+    rpc.assert_not_called()
+
+
 @pytest.mark.asyncio
-async def test_node_starts_and_stops_wallet_with_rpc_and_p2p(tmp_path):
+async def test_node_starts_and_stops_wallet_with_rpc_and_p2p(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setenv("LURACOIN_MINING_CONTROL", "0")
     args = SimpleNamespace(
         host="127.0.0.1",
         port=9999,
@@ -388,6 +419,7 @@ def restore_config():
         ["--network", "testnet"],
         ["--host", "0.0.0.0"],
         ["--explorer-host", "0.0.0.0"],
+        ["--wallet-dir", "/example/wallet", "--wallet-host", "0.0.0.0"],
         ["--seed", "seed.example:9999"],
         [],
     ],
@@ -420,13 +452,58 @@ async def test_private_miner_rejects_unsafe_options(extra, monkeypatch):
     construct.assert_not_called()
 
 
+@pytest.mark.parametrize(
+    "socket,message",
+    [
+        (None, "Private mining requires Redis"),
+        ("relative", "must be absolute"),
+    ],
+)
+async def test_paired_miner_rejects_unsafe_mempool(
+    tmp_path, monkeypatch, socket, message
+):
+    monkeypatch.setenv("LURACOIN_PEER_TLS_DIR", str(tmp_path))
+    monkeypatch.setattr(Config, "NETWORK", "mainnet")
+    monkeypatch.setattr(Config, "CHAIN_ID", 0)
+    monkeypatch.setattr(Config, "REDIS_HOST", "redis.example")
+    monkeypatch.setattr(Config, "REDIS_SOCKET", socket)
+    args = build_parser().parse_args(
+        [
+            "mine",
+            "--address",
+            "test",
+            "--host",
+            "127.0.0.1",
+            "--no-discovery",
+        ]
+    )
+    with (
+        patch("luracoin.wallet.is_valid_address", return_value=True),
+        patch(
+            "luracoin.pairing.server_context", side_effect=AssertionError
+        ) as tls,
+        patch("luracoin.network.miner.MiningNode") as construct,
+        pytest.raises(SystemExit, match=message),
+    ):
+        await run_miner(args)
+    tls.assert_not_called()
+    construct.assert_not_called()
+
+
+@pytest.mark.parametrize("use_socket", [True, False])
 async def test_private_miner_loads_pairing_and_paused_marker(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, use_socket
 ):
     monkeypatch.setenv("LURACOIN_PEER_TLS_DIR", str(tmp_path))
     monkeypatch.setenv("LURACOIN_MINING_CONTROL", "1")
     monkeypatch.setattr(Config, "NETWORK", "mainnet")
     monkeypatch.setattr(Config, "CHAIN_ID", 0)
+    monkeypatch.setattr(
+        Config, "REDIS_HOST", "ignored.example" if use_socket else "localhost"
+    )
+    monkeypatch.setattr(
+        Config, "REDIS_SOCKET", str(tmp_path / "redis") if use_socket else None
+    )
     args = build_parser().parse_args(
         [
             "mine",
