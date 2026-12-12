@@ -1,0 +1,42 @@
+[Unit]
+Description=Luracoin private mainnet full node and miner
+Wants=network.target redis-server.service
+After=network.target redis-server.service
+RequiresMountsFor=/var/lib/luracoin /opt/luracoin
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=luracoin
+Group=luracoin
+WorkingDirectory=/var/lib/luracoin
+EnvironmentFile=/etc/luracoin/node.env
+Environment=PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1
+ExecStartPre=/usr/bin/redis-cli -h 127.0.0.1 -p 6379 ping
+ExecStart=/opt/luracoin/venv/bin/luracoin mine --network mainnet \
+    --data-dir /var/lib/luracoin/mainnet --address ${LURACOIN_REWARD_ADDRESS} \
+    --host 127.0.0.1 --port 9999 --no-discovery --rpc-host 127.0.0.1 --rpc-port 8444 \
+    --explorer-host 127.0.0.1 --explorer-port 8000 --explorer-index \
+    --wallet-dir /opt/luracoin/private-web --wallet-host 127.0.0.1 --wallet-port 8080
+Restart=always
+RestartSec=10
+TimeoutStopSec=45
+Nice=10
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/var/lib/luracoin
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+IPAddressDeny=any
+IPAddressAllow=localhost
+CapabilityBoundingSet=
+RestrictSUIDSGID=yes
+
+[Install]
+WantedBy=multi-user.target

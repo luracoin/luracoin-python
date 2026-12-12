@@ -8,7 +8,7 @@ pública. Todos los enteros son sin signo; se indica su endianess en cada campo.
 
 | Red | Chain ID | Magic P2P | Génesis |
 |---|---:|---|---|
-| mainnet | 0 | `ba77d89f` | No definido; el nodo falla cerrado |
+| mainnet | 0 | `ba77d89f` | Privado y fijado por el operador, sin valor predeterminado |
 | testnet | 1 | `fbc0b6db` | Manifiesto educativo con clave pública conocida |
 | devnet | 2 | `faceb00c` | Manifiesto educativo con clave pública conocida |
 
@@ -164,7 +164,9 @@ máximo global es 8.000.004 bytes y un bloque no puede superar 8.000.000 bytes.
 
 ### Handshake
 
-`VERSION` tiene 18 bytes:
+La parte común de `VERSION` ocupa 18 bytes. En mainnet privada se añaden
+los 32 bytes del ID del génesis en el orden de su representación hexadecimal.
+Se rechaza cualquier ID distinto o ausente antes de `VERACK`.
 
 | Tamaño | Campo | Codificación |
 |---:|---|---|
@@ -181,7 +183,7 @@ Ambos lados intercambian `VERSION` y `VERACK` antes de activar el peer. Un
 
 | Comando | Payload |
 |---|---|
-| `version` | 18 bytes, descritos arriba |
+| `version` | 18 bytes en testnet y devnet, 50 en mainnet privada |
 | `verack` | Vacío |
 | `getpeers` | Vacío |
 | `peers` | `count` u16 LE + hasta 256 pares IPv4(4) + puerto u16 LE |

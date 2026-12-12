@@ -19,7 +19,7 @@ la funcionalidad haya sido auditada para producción.
 - [x] Entropía de wallet obtenida del CSPRNG del sistema.
 - [x] Configuración aislada de `testnet`, `devnet` y `mainnet`; testnet por
   defecto.
-- [x] Mainnet bloqueada cuando no existe un manifiesto de génesis auditado.
+- [x] Mainnet privada bloqueada sin manifiesto y hash de génesis explícitos.
 - [x] P2P v2 con identificación de cadena, límites de payload, un lector por
   peer, ping/pong, discovery básico, relay y apagado limpio.
 - [x] Sincronización secuencial de la cadena lineal.
@@ -55,7 +55,7 @@ la funcionalidad haya sido auditada para producción.
 - [ ] Someter consenso, P2P, RPC, wallet y cadena de suministro a revisión
   independiente.
 
-## Bloqueantes adicionales de mainnet
+## Bloqueantes adicionales de mainnet pública
 
 - [ ] Congelar una especificación versionada y un proceso de upgrades de
   consenso.

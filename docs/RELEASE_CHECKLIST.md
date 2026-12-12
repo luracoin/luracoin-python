@@ -83,7 +83,7 @@ mainnet abiertos; una release mainnet no.
   requerirlo.
 - [ ] Se ha hecho revisión independiente del alcance de la release.
 
-## Puerta de mainnet — todo obligatorio
+## Puerta de mainnet pública — todo obligatorio
 
 - [ ] Consenso soporta forks, selección por trabajo acumulado y reorg atómica.
 - [ ] Existe especificación de consenso versionada y congelada.
@@ -102,5 +102,5 @@ mainnet abiertos; una release mainnet no.
 - [ ] El manifiesto mainnet está fijado y `initialize_chain()` lo valida byte a
   byte.
 
-Mientras cualquier punto de esta sección esté abierto, mainnet debe seguir
-fallando cerrado.
+Mientras cualquier punto de esta sección esté abierto, la mainnet pública debe
+seguir bloqueada. Un génesis educativo privado no satisface estos requisitos.

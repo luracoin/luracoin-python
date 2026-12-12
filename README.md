@@ -13,7 +13,7 @@ Proof of Work con modelo de cuentas.
 |---|---|
 | Consenso lineal, PoW y estado de cuentas | Implementado y cubierto por tests |
 | Testnet y devnet locales | Disponibles; su génesis usa una clave públicamente conocida |
-| Mainnet | Bloqueada de forma intencional: no hay manifiesto de génesis |
+| Mainnet | [Privada y educativa](docs/PRIVATE_MAINNET.md), requiere génesis explícito |
 | Protocolo P2P | Versión 2, incompatible con la versión 1 |
 | Sincronización | Descarga secuencial de la cadena canónica |
 | RPC para wallet | HTTP local autenticado, API v1 |
@@ -95,7 +95,7 @@ mágicos P2P, base Redis y directorio de datos independientes:
 |---|---:|---|---:|---|
 | `testnet` | 1 | `fbc0b6db` | 18444 | Integración local y entre desarrolladores |
 | `devnet` | 2 | `faceb00c` | 28444 | Tests y redes desechables |
-| `mainnet` | 0 | `ba77d89f` | 8444 | Reservada; no puede inicializarse aún |
+| `mainnet` | 0 | `ba77d89f` | 8444 | Privada con génesis fijado por el operador |
 
 Sin opciones, los datos se guardan en `~/.luracoin/<network>`. Puedes cambiar
 la raíz con `LURACOIN_HOME` o usar un directorio exacto con `--data-dir`. No
@@ -139,8 +139,9 @@ luracoin get-block --network testnet <ALTURA>
 Todos los subcomandos aceptan `--network` y `--data-dir`. `node` y `mine`
 también aceptan `--rpc-host`, pero el servidor rechaza direcciones que no sean
 loopback (`127.0.0.1`, `::1` o `localhost`). Seleccionar `mainnet` no la activa:
-los comandos que inicializan cadena terminan con error hasta que exista un
-génesis nuevo y auditado.
+la cadena privada requiere un manifiesto propio y el ID del génesis. Consulta
+[la guía de mainnet privada](docs/PRIVATE_MAINNET.md). Para minar en solitario
+usa `--host 127.0.0.1 --no-discovery` sin semillas.
 
 No hay seeds públicos configurados. Para una prueba entre nodos, repite
 `--seed HOST:PORT` en `node` o `mine` con las direcciones controladas que deban
@@ -330,7 +331,7 @@ y la
 - No hay finalización fiable ante forks mientras falten selección por trabajo
   acumulado y reorganizaciones.
 - El protocolo, la criptografía, el almacenamiento y el proceso de release
-  necesitan auditoría independiente antes de considerar una mainnet.
+  necesitan auditoría independiente antes de considerar una mainnet pública.
 
 Consulta la
 [`SECURITY.md`](https://github.com/luracoin/luracoin-python/blob/master/SECURITY.md)
