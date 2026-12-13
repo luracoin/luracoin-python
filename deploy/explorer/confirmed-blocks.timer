@@ -1,0 +1,11 @@
+[Unit]
+Description=Check the confirmed Luracoin index for new block files
+
+[Timer]
+OnBootSec=15s
+OnUnitInactiveSec=10s
+AccuracySec=1s
+Unit=confirmed-blocks.service
+
+[Install]
+WantedBy=timers.target

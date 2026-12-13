@@ -1,0 +1,38 @@
+[Unit]
+Description=Publish verified Luracoin blocks from the local confirmed index
+After=local-fs.target
+[Service]
+Type=oneshot
+User=lura-archive
+Group=lura-archive
+SupplementaryGroups=lura-public
+Environment=LURACOIN_NETWORK=mainnet
+BindReadOnlyPaths=/var/lib/luracoin/mainnet/blocks:/run/lura-archive-blocks
+ExecStart=/opt/luracoin/venv/bin/python -I -B /opt/lura-archive/confirmed_blocks.py --blocks /run/lura-archive-blocks --index /var/lib/lura-public/chain.sqlite --output /srv/lura-published --genesis-id-file /opt/lura-archive/genesis.id
+UMask=0022
+ReadWritePaths=/srv/lura-published
+InaccessiblePaths=-/etc/luracoin -/etc/luracoin-manager -/var/lib/lura-activity -/run/luracoin-rotation -/run/credentials
+ProtectSystem=strict
+ProtectHome=yes
+PrivateNetwork=yes
+IPAddressDeny=any
+SocketBindDeny=any
+RestrictAddressFamilies=AF_UNIX
+SystemCallFilter=~@network-io
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelLogs=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+ProtectProc=invisible
+CapabilityBoundingSet=
+RestrictNamespaces=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+LimitCORE=0
+MemoryMax=180M
+CPUQuota=20%
+Nice=15
+TimeoutStartSec=10min
