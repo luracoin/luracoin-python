@@ -39,24 +39,29 @@ jobs:
         run: uv lock --check
       - name: Install the locked project
         run: uv sync --frozen --extra dev --python python
+      - name: Audit locked runtime, development and audit dependencies
+        run: |
+          # Freeze the actual matrix environment first to preserve version markers.
+          uv pip freeze --python .venv/bin/python --exclude-editable > "$RUNNER_TEMP/node.txt"
+          audit_env="$RUNNER_TEMP/audit-venv"
+          UV_PROJECT_ENVIRONMENT="$audit_env" uv sync --frozen --only-group audit --python 3.12
+          uv pip freeze --python "$audit_env/bin/python" > "$RUNNER_TEMP/audit.txt"
+          "$audit_env/bin/pip-audit" --strict --disable-pip --no-deps -r "$RUNNER_TEMP/node.txt"
+          "$audit_env/bin/pip-audit" --strict --disable-pip --no-deps -r "$RUNNER_TEMP/audit.txt"
       - name: Compile
-        run: uv run python -m compileall -q luracoin
+        run: uv run --no-sync python -m compileall -q luracoin
       - name: Check production code style
         run: |
-          uv run black --check luracoin
-          uv run flake8 luracoin
-      - name: Audit locked runtime dependencies
-        run: |
-          uv export --frozen --no-dev --no-emit-project --output-file requirements-audit.txt
-          uv run pip-audit --requirement requirements-audit.txt
+          uv run --no-sync black --check luracoin
+          uv run --no-sync flake8 luracoin
       - name: Test with coverage
         run: |
-          uv run coverage run --source=luracoin -m pytest -q
-          uv run coverage report --fail-under=80
+          uv run --no-sync coverage run --source=luracoin -m pytest -q
+          uv run --no-sync coverage report --fail-under=80
       - name: Build distributions
         run: |
           uv build --clear --python python
-          uv run twine check --strict dist/*
+          uv run --no-sync twine check --strict dist/*
       - name: Smoke-test the wheel
         run: |
           python -m venv /tmp/luracoin-wheel-smoke
