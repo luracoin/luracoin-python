@@ -351,6 +351,15 @@ hexadecimal del ID de génesis ASCII en minúsculas sin salto de línea.
 Verifica ese ID con una copia de confianza. La API puede servir otras redes
 para clientes propios. El frontend de mainnet rechazará sus datos.
 
+### Publicación opcional del bloque completo
+
+Para un explorador abierto, el [exportador de bloques confirmados](../deploy/explorer/CONFIRMED_BLOCKS.md)
+genera ficheros binarios para `GET /chain/raw/{hash}`. El navegador puede
+comprobar su identificador y mostrar todos los bytes, incluidas las direcciones
+y las firmas. Solo activa esa publicación si aceptas que cualquiera pueda
+conservar esos datos y relacionar pagos. El exportador usa el índice local,
+funciona separado del servidor HTTP y deja intactos los modos anteriores.
+
 ## Exposición y límites de seguridad
 
 El bind predeterminado `127.0.0.1` evita la exposición accidental. La API es

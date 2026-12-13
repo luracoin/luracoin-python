@@ -1,0 +1,13 @@
+# Include inside the existing HTTPS server with its CORS and rate limits.
+location ^~ /chain/raw/ {
+    if ($request_method != GET) { return 405; }
+    if ($args != "") { return 404; }
+    if ($uri !~ "^/chain/raw/[0-9a-f]{64}$") { return 404; }
+    root /srv/lura-published;
+    types { }
+    default_type application/octet-stream;
+    autoindex off;
+    disable_symlinks on;
+    max_ranges 0;
+    try_files $uri =404;
+}
