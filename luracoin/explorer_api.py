@@ -25,6 +25,7 @@ from pydantic import BaseModel
 from luracoin.blocks import Block
 from luracoin.chain import Chain
 from luracoin.config import Config
+from luracoin.explorer_metrics import Mempool, committed_tip, serialized_bytes
 from luracoin.wallet import is_valid_address
 
 API_VERSION = 1
@@ -133,6 +134,7 @@ class BlockSummary(BaseModel):
     bits: str
     transaction_count: int
     size_bytes: int
+    chain_bytes: Optional[int] = None
     total_fees: str
     reward: str
     confirmations: int
@@ -167,6 +169,8 @@ class CapabilityState(BaseModel):
     address_ranking: bool
     address_history: bool
     aggregate_stats: bool
+    mempool: bool
+    chain_size: bool
 
 
 class StatusResponse(BaseModel):
@@ -176,10 +180,25 @@ class StatusResponse(BaseModel):
     initialized: bool
     height: int
     tip_id: Optional[str] = None
+    chain_bytes: Optional[int] = None
     ready: bool
     syncing: bool
     index: IndexState
     capabilities: CapabilityState
+
+
+class PendingPayment(BaseModel):
+    id: str
+    amount: str
+    fee: str
+
+
+class MempoolResponse(BaseModel):
+    available: bool
+    tip_id: str
+    sampled_at: int
+    pending_count: int
+    items: list[PendingPayment]
 
 
 class FeatureAvailability(BaseModel):
@@ -258,6 +277,7 @@ class ExplorerStats(BaseModel):
     indexed_height: int
     indexed_block_id: Optional[str] = None
     blocks: int
+    chain_bytes: Optional[int] = None
     transactions: int
     addresses: int
     total_fees: str
@@ -348,7 +368,7 @@ def _block_summary_payload(
         payload.pop("txns", None)
     # Transactions have a fixed canonical length, so a list view does not
     # need to reserialize (and rehash) the entire block just to report size.
-    size_bytes = 118 + len(block.txns) * Config.TRANSACTION_LENGTH
+    size_bytes = serialized_bytes(1, len(block.txns))
     total_fees = 0
     reward = 0
     for transaction in block.txns:
@@ -746,10 +766,25 @@ def _normalise_page(
     return {"items": _json_safe(items), "pagination": pagination}
 
 
+async def _attach_sizes(index, items):
+    """Never let an unavailable index block the core block routes."""
+    lookup = getattr(index, "block_totals", None)
+    if not callable(lookup) or not items:
+        return
+    try:
+        by_id = await asyncio.to_thread(lookup, [item["id"] for item in items])
+        for item in items:
+            if item["id"] in by_id:
+                item["chain_bytes"] = by_id[item["id"]]
+    except Exception:
+        log.warning("Explorer sizes unavailable")
+
+
 def create_explorer_app(
     node: Any = None,
     index: Any = None,
     indexer: Any = None,
+    mempool: Optional[Mempool] = None,
 ) -> FastAPI:
     """Create the public explorer ASGI application.
 
@@ -826,6 +861,9 @@ def create_explorer_app(
 
         initialized, height, tip_id = await asyncio.to_thread(read_status)
         index_state = await _index_state(index, indexer)
+        tip = {"id": tip_id}
+        if tip_id:
+            await _attach_sizes(index, [tip])
         return {
             "network": Config.NETWORK,
             "chain_id": Config.CHAIN_ID,
@@ -833,6 +871,7 @@ def create_explorer_app(
             "initialized": initialized,
             "height": height,
             "tip_id": tip_id,
+            "chain_bytes": tip.get("chain_bytes"),
             "ready": bool(getattr(node, "ready", initialized)),
             "syncing": bool(getattr(node, "syncing", False)),
             "index": index_state,
@@ -846,8 +885,29 @@ def create_explorer_app(
                 "address_ranking": index_state["ready"],
                 "address_history": index_state["ready"],
                 "aggregate_stats": index_state["ready"],
+                "chain_size": "chain_bytes" in tip,
+                "mempool": mempool is not None,
             },
         }
+
+    @app.get(
+        f"{API_PREFIX}/mempool",
+        tags=["core"],
+        summary="Current local mempool, limited to 128 pending transfers",
+        response_model=MempoolResponse,
+    )
+    async def get_mempool() -> JSONResponse:
+        if mempool is None:
+            raise _ApiProblem(503, "mempool_disabled")
+        chain = _chain_for(node)
+
+        tip_id = await asyncio.to_thread(committed_tip, chain)
+        snapshot = mempool.current(tip_id) if tip_id else None
+        if snapshot is None:
+            raise _ApiProblem(503, "mempool_unavailable")
+        return JSONResponse(
+            snapshot.public(), headers={"Cache-Control": "no-store"}
+        )
 
     @app.get(
         f"{API_PREFIX}/features",
@@ -885,6 +945,7 @@ def create_explorer_app(
             offset=offset,
             before_height=before_height,
         )
+        await _attach_sizes(index, page["items"])
         return {"network": Config.NETWORK, **page}
 
     @app.get(
@@ -903,10 +964,9 @@ def create_explorer_app(
         )
         if block is None:
             raise _ApiProblem(404, "block_not_found")
-        return {
-            "network": Config.NETWORK,
-            "block": _block_summary_payload(block, chain_height=chain_height),
-        }
+        summary = _block_summary_payload(block, chain_height=chain_height)
+        await _attach_sizes(index, [summary])
+        return {"network": Config.NETWORK, "block": summary}
 
     @app.get(
         f"{API_PREFIX}/blocks/{{block_ref}}/transactions",
@@ -1144,6 +1204,8 @@ class ExplorerApiServer:
         index_enabled: bool = False,
         index_path: Optional[str] = None,
         poll_interval: float = 2.0,
+        mempool_enabled: bool = False,
+        feed_only: bool = False,
     ) -> None:
         if not isinstance(host, str) or not host.strip():
             raise ValueError("Explorer API host must be non-empty")
@@ -1159,13 +1221,15 @@ class ExplorerApiServer:
         self.node = node
         self.host = host
         self.port = port
-        self.index_enabled = bool(index_enabled)
+        self.feed_only = feed_only
+        self.index_enabled = bool(index_enabled or feed_only)
+        self.mempool = Mempool(_chain_for(node)) if mempool_enabled else None
         self.index_path = index_path
         self.poll_interval = float(poll_interval)
 
         self.index = None
         self.indexer = None
-        self.app = create_explorer_app(node=node)
+        self.app = self._application()
         self._server = None
         self._serve_task = None
         self._lock = asyncio.Lock()
@@ -1211,10 +1275,18 @@ class ExplorerApiServer:
             block_cls=Block,
             poll_interval=self.poll_interval,
         )
-        self.app = create_explorer_app(
+        self.app = self._application()
+
+    def _application(self) -> FastAPI:
+        if self.feed_only:
+            from luracoin.explorer_feed import create_feed_app
+
+            return create_feed_app(self.index, self.indexer, self.mempool)
+        return create_explorer_app(
             node=self.node,
             index=self.index,
             indexer=self.indexer,
+            mempool=self.mempool,
         )
 
     async def start(self) -> None:
@@ -1226,6 +1298,8 @@ class ExplorerApiServer:
                 await self._prepare_index()
                 if self.indexer is not None:
                     await _call_lifecycle(self.indexer, "start")
+                if self.mempool is not None:
+                    await self.mempool.start()
                 config = uvicorn.Config(
                     self.app,
                     host=self.host,
@@ -1267,6 +1341,8 @@ class ExplorerApiServer:
             await self._teardown_index()
 
     async def _teardown_index(self) -> None:
+        if self.mempool is not None:
+            await self.mempool.stop()
         if self.indexer is not None:
             with contextlib.suppress(Exception):
                 await _call_lifecycle(self.indexer, "stop")
@@ -1276,7 +1352,7 @@ class ExplorerApiServer:
         if self.index_enabled:
             self.indexer = None
             self.index = None
-            self.app = create_explorer_app(node=self.node)
+            self.app = self._application()
 
     async def _stop_uvicorn(self) -> None:
         server = self._server

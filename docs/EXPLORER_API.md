@@ -37,8 +37,9 @@ Los puertos predeterminados dependen de la red:
 | testnet | 18000 |
 | devnet | 28000 |
 
-Mainnet continúa bloqueada hasta que exista un génesis público y auditado; el
-puerto se reserva para mantener una configuración consistente entre redes.
+La [mainnet privada](PRIVATE_MAINNET.md) requiere el manifiesto y el hash de
+génesis propios de la cadena. Conserva los que ya uses. Las órdenes de
+testnet siguientes son ejemplos aislados para probar una instalación nueva.
 
 Para crear y poblar el índice histórico:
 
@@ -60,6 +61,8 @@ core continúan disponibles durante todo el backfill.
 | `--explorer-host`, `--api-host` | `LURACOIN_EXPLORER_HOST` | `127.0.0.1` | Dirección de escucha. |
 | `--explorer-port`, `--api-port` | `LURACOIN_EXPLORER_PORT` | Según la red | Puerto de escucha. |
 | `--explorer-index` / `--no-explorer-index` | `LURACOIN_EXPLORER_INDEX` | `false` | Crea, rellena y sigue el índice SQLite. |
+| `--explorer-mempool` | — | `false` | Activa el muestreo local de transferencias pendientes. |
+| `--explorer-feed-only` | — | `false` | Limita el servidor a `/chain/`. Requiere `--explorer-index`. |
 | `--explorer-db` | `LURACOIN_EXPLORER_DB` | `<data-dir>/explorer.sqlite3` | Ruta de la proyección SQLite. |
 | — | `LURACOIN_EXPLORER_INDEX_INTERVAL` | `2` segundos | Intervalo base entre pasadas del indexador. |
 
@@ -84,7 +87,7 @@ como predeterminado desde el entorno.
 Todos los importes monetarios se expresan en **lurashis** y se devuelven como
 strings decimales para no perder precisión al consumirlos desde JavaScript:
 `1 LURA = 100.000.000 lurashis`. El contrato exacto de cada respuesta está
-siempre disponible en `/openapi.json`.
+disponible en `/openapi.json` en el modo normal.
 
 ### Disponibles sin SQLite
 
@@ -92,6 +95,7 @@ siempre disponible en `/openapi.json`.
 |---|---|
 | `GET /health` | Salud del proceso y red configurada. |
 | `GET /api/v1/status` | Altura, punta, sincronización, capacidades y progreso del índice. |
+| `GET /api/v1/mempool` | Muestra de pagos pendientes si se activó `--explorer-mempool`. |
 | `GET /api/v1/features` | Disponibilidad de la API core y del índice. |
 | `GET /api/v1/blocks` | Bloques canónicos, del más reciente al más antiguo. |
 | `GET /api/v1/blocks/{height-or-hash}` | Resumen de un bloque por altura o hash. |
@@ -218,17 +222,134 @@ copia de seguridad, como una unidad, `explorer.sqlite3` y sus posibles ficheros
 una proyección nueva desde la cadena canónica. Todavía no existe un comando
 independiente `reindex`.
 
-## Integración con el frontend público
+## Tamaño serializado y mempool
 
-`luracoin-website` consume la URL base mediante una variable pública de build:
+Para probarlo desde una copia limpia del repositorio necesitas Python 3.10
+a 3.12 y una instancia de Redis local con la base seleccionada reservada a
+Luracoin. El propio nodo proporciona estas métricas. Puedes consultarlas sin
+crear una wallet, minar ni instalar un gestor de minería. Instala el paquete
+en un entorno virtual y arranca un nodo de prueba en loopback. El mismo
+conjunto de opciones funciona con `mine`.
 
 ```sh
-PUBLIC_EXPLORER_API_URL=https://explorer-api.example.com npm run build
+python3 -m venv .venv
+.venv/bin/python -m pip install .
+.venv/bin/luracoin node --network testnet --host 127.0.0.1 --no-discovery \
+  --explorer-index --explorer-mempool
 ```
 
-La URL debe apuntar a esta API y nunca al RPC privado `/v1`. El navegador añade
-por sí mismo rutas como `/api/v1/status` o `/api/v1/blocks`; por tanto, configura
-solo el origen base y no una ruta concreta.
+En otra terminal, comprueba los datos tras el primer muestreo y la indexación.
+
+```sh
+curl -fsS http://127.0.0.1:18000/api/v1/status
+curl -fsS http://127.0.0.1:18000/api/v1/blocks/0
+curl -fsS http://127.0.0.1:18000/api/v1/stats
+curl -fsS http://127.0.0.1:18000/api/v1/mempool
+```
+
+Cada resumen devuelve `size_bytes`, incluso sin SQLite. El protocolo actual
+ocupa 118 bytes de cabecera y 213 por transacción, incluida la recompensa.
+El génesis mide 331 bytes. Un bloque con una recompensa y dos pagos mide 757.
+Estas cifras excluyen los prefijos del fichero, SQLite, RocksDB y la mempool.
+
+El índice guarda `chain_bytes` por altura, desde el génesis hasta ese bloque
+inclusive. En la lista y el detalle se consulta por hash. En `status` solo se
+incluye si el hash de la punta tiene medida. `capabilities.chain_size` refleja
+esa disponibilidad. En `stats` el total corresponde a `indexed_block_id`.
+El cálculo usa contadores incrementales y cada consulta evita sumar el
+historial. El primer arranque con un índice v1 rellena los acumulados de
+v2 por páginas de 1.000 filas en una transacción. Prevé espacio para el WAL.
+Si falla, conserva el índice anterior y comprueba la red y la integridad.
+Para volver a un binario v1 conserva una copia v1 en frío o reconstruye el
+índice derivado con ese binario. La cadena canónica permanece intacta.
+
+La mempool es local y puede variar entre nodos. Se activa por separado,
+incluso sin índice. `capabilities.mempool` indica si está habilitada.
+Un lector en segundo plano toma una muestra aproximadamente cada cinco
+segundos. Los visitantes comparten esa muestra. Las consultas HTTP no
+lanzan exploraciones de Redis ni firman o envían pagos.
+
+| Campo | Significado |
+|---|---|
+| `available` | La muestra es válida para la punta indicada. |
+| `sampled_at` | Segundos Unix al concluir la lectura. |
+| `tip_id` | Hash del bloque al que corresponde la muestra. |
+| `pending_count` | Número de transferencias pendientes observadas. |
+| `items` | Hasta 128 transferencias por comisión descendente y luego por ID ascendente. Cada elemento contiene solo `id`, `amount` y `fee`. |
+
+Los importes y comisiones son cadenas decimales en lurashis. Una muestra
+válida puede tener cero elementos. Una transferencia pendiente puede
+desaparecer antes de confirmarse. Los identificadores, importes y horarios
+permiten correlaciones. Activa la función solo si aceptas compartirlos.
+
+El lector acota la carga a 4.096 claves en la base, 2.048 candidatos y 128
+pasadas de SCAN. Lee por lotes de 128 con un presupuesto de dos segundos
+entre lotes. Descarta duplicados, reservas sin pago, pagos ya confirmados y
+operaciones sin su reserva de secuencia. Si se agota el presupuesto, falta
+Redis, hay registros no válidos, cambia la punta o la muestra alcanza los
+45 segundos, la ruta normal devuelve HTTP 503 con `mempool_unavailable`.
+Sin el flag devuelve 503 con `mempool_disabled`. Para escalar por encima
+del límite se requiere un índice de pendientes más grande o incremental.
+El límite de lectura no modifica la admisión ni las reglas de consenso.
+
+## Integración con el frontend público
+
+Para servir solo el contrato de lectura de la web, detén el proceso del
+ejemplo anterior y arráncalo con la opción adicional. Mantén el puerto
+P2P en loopback y Redis y RPC fuera de cualquier proxy público.
+
+```sh
+.venv/bin/luracoin node --network testnet --host 127.0.0.1 --no-discovery \
+  --explorer-index --explorer-mempool --explorer-feed-only
+```
+
+| Petición GET | Respuesta |
+|---|---|
+| `/chain/status` | Red, ID de cadena, génesis, altura, hash, bytes acumulados, último seguimiento correcto del índice y estado de la muestra. |
+| `/chain/blocks?before=N` | Hasta 20 resúmenes recientes con altura menor que N. Al omitir el parámetro comienza por la punta. |
+| `/chain/blocks/{altura-o-hash}` | Resumen con tamaños y dificultad en formato entero. |
+| `/chain/blocks/{altura}/transactions?start=N` | Hasta 20 transacciones desde la posición N, incluida. La posición cero es la recompensa o asignación inicial. |
+| `/chain/transactions` | Hasta 20 transacciones confirmadas recientes. |
+| `/chain/transactions/{id}` | ID, altura, posición, tipo, importe y comisión de una transacción confirmada. |
+| `/chain/mempool` | Muestra de pendientes o `{"available":false}` mientras no haya muestra válida. |
+
+Este cliente mínimo lee el último bloque y comprueba que la muestra y el
+estado corresponden a la misma punta. Con el nodo de ejemplo aislado y sin
+pagos, tras el primer muestreo debería mostrar altura 0, 331 bytes de bloque,
+331 bytes acumulados y 0 pendientes.
+
+```python
+import json
+from urllib.request import urlopen
+
+def read(path):
+    with urlopen("http://127.0.0.1:18000/chain/" + path, timeout=3) as response:
+        return json.load(response)
+
+status = read("status")
+block = read("blocks/" + status["tip_id"])["block"]
+pool = read("mempool")
+pending = "sin muestra"
+if pool["available"] and pool["tip_id"] == block["id"]:
+    pending = pool["pending_count"]
+print(block["height"], block["size_bytes"], block["chain_bytes"], pending)
+```
+
+Este modo utiliza el mismo índice. Durante el arranque y ante errores de
+seguimiento puede devolver 503. Omite las direcciones, firmas, claves
+públicas y secuencias de pago. Desactiva las rutas normales del explorador,
+Swagger y OpenAPI en ese puerto. La base SQLite completa sigue conteniendo
+direcciones y debe mantenerse privada. Este modo filtra respuestas dentro
+del proceso del nodo. Para aislar procesos en un entorno público, usa una
+proyección separada con los mismos campos y restringe los permisos del
+servidor HTTP. El RPC privado conserva su propio puerto y autenticación.
+
+La web de producción comprueba mainnet, el ID 0 y el génesis fijado. Para
+conectar una instancia a tu propia mainnet configura `PUBLIC_CHAIN_ORIGIN`
+con el origen HTTPS sin barra final y `PUBLIC_CHAIN_PIN` con el SHA-256
+hexadecimal del ID de génesis ASCII en minúsculas sin salto de línea.
+Verifica ese ID con una copia de confianza. La API puede servir otras redes
+para clientes propios. El frontend de mainnet rechazará sus datos.
 
 ## Exposición y límites de seguridad
 

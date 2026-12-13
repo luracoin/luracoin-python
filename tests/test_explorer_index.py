@@ -3,8 +3,10 @@ import sqlite3
 import threading
 from dataclasses import dataclass
 
+import httpx
 import pytest
 
+from luracoin.explorer_feed import create_feed_app
 from luracoin.explorer_index import (
     SCHEMA_VERSION,
     ExplorerChainDivergence,
@@ -12,6 +14,7 @@ from luracoin.explorer_index import (
     ExplorerIndexer,
     ExplorerIndexNotInitialized,
     ExplorerNetworkMismatch,
+    ExplorerSchemaError,
 )
 from luracoin.blocks import Block
 from luracoin.chain import Chain
@@ -184,11 +187,62 @@ def test_backfill_real_canonical_genesis(tmp_path):
         assert index.backfill(Chain(), Block) == 1
         assert index.get_metadata()["indexed_block_id"] == genesis.id
         assert index.get_stats()["blocks"] == 1
+        assert index.get_stats()["chain_bytes"] == len(genesis.serialize())
         address = index.list_addresses(limit=1)["items"][0]
         assert address["address"] == GENESIS_ADDRESS
         assert address["balance"] == str(Config.COINS_TO_FORGE)
     finally:
         index.close()
+
+
+@pytest.mark.asyncio
+async def test_public_feed_links_confirmed_payment_to_indexed_sizes(
+    tmp_path, fake_chain
+):
+    with ExplorerIndex(
+        tmp_path / "explorer.sqlite3", network="testnet", chain_id=1
+    ) as index:
+        follower = ExplorerIndexer(
+            index, chain=fake_chain, block_cls=FakeBlockSource
+        )
+        await follower.run_once()
+        transport = httpx.ASGITransport(app=create_feed_app(index, follower))
+        async with httpx.AsyncClient(
+            transport=transport, base_url="http://test"
+        ) as api:
+            blocks = (await api.get("/chain/blocks")).json()["items"]
+            assert [(b["size_bytes"], b["chain_bytes"]) for b in blocks] == [
+                (544, 875),
+                (331, 331),
+            ]
+            assert (await api.get("/chain/status")).json()[
+                "chain_bytes"
+            ] == 875
+            assert (await api.get("/chain/blocks?before=1")).json() == {
+                "items": [blocks[1]]
+            }
+            rows = (await api.get("/chain/blocks/1/transactions")).json()[
+                "items"
+            ]
+            assert rows[0]["kind"] == "reward"
+            transfer = rows[1]
+            assert transfer == {
+                "id": _hash(3),
+                "height": 1,
+                "position": 1,
+                "kind": "transfer",
+                "amount": "900",
+                "fee": "100",
+            }
+            assert (
+                await api.get("/chain/blocks/1/transactions?start=1")
+            ).json() == {"items": [transfer]}
+            assert (
+                await api.get("/chain/transactions/" + transfer["id"])
+            ).json() == transfer
+            assert (await api.get("/chain/transactions")).json()["items"][
+                0
+            ] == transfer
 
 
 def test_backfill_uses_batches_and_preserves_unsigned_amounts(
@@ -246,6 +300,7 @@ def test_backfill_uses_batches_and_preserves_unsigned_amounts(
             "indexed_height": 1,
             "indexed_block_id": _hash(101),
             "blocks": 2,
+            "chain_bytes": 875,
             "transactions": 3,
             "addresses": 2,
             "total_fees": "100",
@@ -377,6 +432,7 @@ def test_resume_and_repeated_backfill_are_idempotent(tmp_path, fake_chain):
         assert index.backfill(fake_chain, FakeBlockSource) == 0
         assert index.get_stats()["blocks"] == 3
         assert index.get_stats()["transactions"] == 4
+        assert index.get_stats()["chain_bytes"] == 1206
         assert index.list_blocks(limit=10, offset=0)["total"] == 3
     finally:
         index.close()
@@ -499,6 +555,7 @@ def test_stop_request_rolls_back_the_in_progress_block(tmp_path, fake_chain):
         )
         assert index.get_metadata()["indexed_height"] == -1
         assert index.get_stats()["blocks"] == 0
+        assert index.get_stats()["chain_bytes"] == 0
         assert index.backfill(fake_chain, FakeBlockSource) == 2
     finally:
         index.close()
@@ -560,3 +617,39 @@ async def test_async_indexer_polling_start_and_stop(tmp_path, fake_chain):
         index.close()
 
     assert follower.running is False
+
+
+def test_v1_size_migration_and_rollback(tmp_path, fake_chain):
+    path = tmp_path / "v1.sqlite3"
+    with ExplorerIndex(path, network="testnet", chain_id=1) as index:
+        index.backfill(fake_chain, FakeBlockSource)
+        assert [
+            row["chain_bytes"] for row in index.list_blocks()["items"]
+        ] == [875, 331]
+
+    # Recreate the legacy layout, including an inconsistent size.
+    with sqlite3.connect(path) as db:
+        db.execute("ALTER TABLE blocks DROP COLUMN chain_bytes")
+        db.execute("UPDATE metadata SET value='1' WHERE key='schema_version'")
+        db.execute("PRAGMA user_version=1")
+        db.execute("UPDATE blocks SET size_bytes=1 WHERE height=1")
+
+    with pytest.raises(ExplorerNetworkMismatch):
+        ExplorerIndex(path, network="devnet", chain_id=2).initialize()
+    with pytest.raises(ExplorerSchemaError):
+        ExplorerIndex(path, network="testnet", chain_id=1).initialize()
+    with sqlite3.connect(path) as db:
+        assert db.execute("PRAGMA user_version").fetchone()[0] == 1
+        assert "chain_bytes" not in [
+            r[1] for r in db.execute("PRAGMA table_info(blocks)")
+        ]
+        db.execute("UPDATE blocks SET size_bytes=544 WHERE height=1")
+
+    for _ in range(2):
+        with ExplorerIndex(path, network="testnet", chain_id=1) as index:
+            assert index.get_metadata()["schema_version"] == 2
+            assert index.block_totals(
+                [_hash(100), _hash(101), _hash(999)]
+            ) == {_hash(100): 331, _hash(101): 875}
+            assert index.backfill(fake_chain, FakeBlockSource) == 0
+            assert index.get_stats()["chain_bytes"] == 875

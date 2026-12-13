@@ -9,6 +9,8 @@ from aiohttp.test_utils import TestClient, TestServer
 from luracoin.blocks import Block
 from luracoin.chain import Chain
 from luracoin.config import Config
+from luracoin.explorer_metrics import pool_items, sample
+from luracoin.genesis import initialize_chain
 from luracoin.network.node import Node
 from luracoin.rpc import RpcServer
 from luracoin.transactions import Transaction
@@ -40,6 +42,8 @@ def live_redis():
 async def test_signed_transaction_round_trips_through_rpc_and_real_mempool(
     live_redis,
 ):
+    genesis = initialize_chain()
+    assert not sample(Chain()).payments
     Chain().set_account(
         WALLET_1["address"],
         {"balance": 1_000, "nonce": 0},
@@ -69,6 +73,13 @@ async def test_signed_transaction_round_trips_through_rpc_and_real_mempool(
         assert receipt["broadcast"] is False
         assert receipt["relay_count"] == 0
         assert receipt["transaction"]["id"] == transaction.id
+        view = sample(Chain()).public()
+        assert view["tip_id"] == genesis.id
+        assert view["pending_count"] == 1
+        assert view["items"] == [
+            {"id": transaction.id, "amount": "100", "fee": "5"}
+        ]
+        assert live_redis.get(transaction.id) == transaction.serialize()
 
         response = await client.get(
             f"/v1/accounts/{WALLET_1['address']}",
@@ -129,6 +140,7 @@ def test_confirmed_competitor_removes_real_redis_orphan(live_redis):
     block.clean_mempool()
     assert live_redis.get(local.id) == local.serialize()
     assert live_redis.get(local.mempool_nonce_key) is None
+    assert pool_items(live_redis) == []
 
     node._forget_confirmed_transactions(block, captured)
     assert live_redis.get(local.id) is None
