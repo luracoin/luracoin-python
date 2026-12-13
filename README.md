@@ -185,6 +185,20 @@ La guía operativa completa, con configuración, endpoints, estados del
 backfill, almacenamiento y recomendaciones para exposición pública, está en
 [`docs/EXPLORER_API.md`](docs/EXPLORER_API.md).
 
+Cada bloque informa de su tamaño serializado en `size_bytes`. Activa
+`--explorer-index` para obtener también `chain_bytes` por altura y en las
+estadísticas. Añade `--explorer-mempool` a `node` o `mine` para consultar
+`GET /api/v1/mempool`. El muestreo es opcional y no requiere una wallet.
+
+```sh
+luracoin node --network testnet --host 127.0.0.1 --no-discovery \
+  --explorer-index --explorer-mempool
+```
+
+Para servir únicamente los resúmenes de la web bajo `/chain/`, añade
+`--explorer-feed-only`. Consulta la [guía reproducible](docs/EXPLORER_API.md#tamaño-serializado-y-mempool)
+para ver los límites, la migración del índice y las diferencias de privacidad.
+
 Estas rutas funcionan en cualquier full node sin crear una base adicional:
 
 - `GET /health`

@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- Add cumulative serialized sizes by height and at the indexed tip, with an
+  atomic upgrade of the optional SQLite explorer index from v1 to v2.
+- Add opt-in local mempool snapshots and a restricted `/chain/` website feed
+  for both node and miner commands. See [the API guide](docs/EXPLORER_API.md).
+
 ## 0.1.0 — 2026-08-31
 
 First testnet-alpha release of the current protocol.

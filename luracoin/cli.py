@@ -163,6 +163,16 @@ def _add_service_options(parser: argparse.ArgumentParser) -> None:
         type=_port,
         help="Explorer API port (network-specific default when omitted)",
     )
+    parser.add_argument(
+        "--explorer-mempool",
+        action="store_true",
+        help="Opt into bounded, read-only local pending payment summaries.",
+    )
+    parser.add_argument(
+        "--explorer-feed-only",
+        action="store_true",
+        help="Serve only /chain/ summaries (requires --explorer-index).",
+    )
     explorer_index = parser.add_mutually_exclusive_group()
     explorer_index.add_argument(
         "--explorer-index",
@@ -207,6 +217,10 @@ def cli(argv: Optional[Iterable[str]] = None) -> None:
         args, "explorer_api", False
     ):
         parser.error("--explorer-index requires --explorer-api")
+    if getattr(args, "explorer_mempool", False) and not args.explorer_api:
+        parser.error("--explorer-mempool requires --explorer-api")
+    if getattr(args, "explorer_feed_only", False) and not args.explorer_index:
+        parser.error("--explorer-feed-only requires --explorer-index")
     Config.configure(network=args.network, data_dir=args.data_dir)
     Config.ensure_data_dirs()
     logging.basicConfig(
@@ -452,6 +466,8 @@ def _explorer_api_for_args(args, node):
             getattr(args, "explorer_port", None) or Config.EXPLORER_API_PORT
         ),
         index_enabled=index_enabled,
+        mempool_enabled=getattr(args, "explorer_mempool", False),
+        feed_only=getattr(args, "explorer_feed_only", False),
         index_path=(
             getattr(args, "explorer_db", None) or Config.EXPLORER_DB_PATH
         ),

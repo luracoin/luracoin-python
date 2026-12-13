@@ -11,9 +11,11 @@ Constructing :class:`ExplorerIndex` has no filesystem side effects.  Call
 from __future__ import annotations
 
 import asyncio
+from contextlib import contextmanager
 import logging
 import sqlite3
 import threading
+import time
 from dataclasses import dataclass
 from itertools import chain as iter_chain
 from pathlib import Path
@@ -33,8 +35,9 @@ from typing import (
 from luracoin.blocks import Block
 from luracoin.chain import Chain
 from luracoin.config import Config
+from luracoin.explorer_metrics import serialized_bytes
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 DEFAULT_DATABASE_NAME = "explorer.sqlite3"
 DEFAULT_BATCH_SIZE = 100
 DEFAULT_POLL_INTERVAL = 1.0
@@ -103,6 +106,7 @@ CREATE TABLE IF NOT EXISTS blocks (
     version INTEGER NOT NULL,
     transaction_count INTEGER NOT NULL,
     size_bytes INTEGER NOT NULL,
+    chain_bytes INTEGER NOT NULL,
     total_fees TEXT NOT NULL,
     total_transferred TEXT NOT NULL,
     reward TEXT NOT NULL
@@ -263,7 +267,9 @@ class ExplorerIndex:
         user_version = int(
             connection.execute("PRAGMA user_version").fetchone()[0]
         )
-        if user_version not in (0, SCHEMA_VERSION):
+        if user_version == 1:
+            self._upgrade_v1(connection)
+        elif user_version not in (0, SCHEMA_VERSION):
             raise ExplorerSchemaError(
                 "unsupported explorer schema version " f"{user_version}"
             )
@@ -277,6 +283,62 @@ class ExplorerIndex:
             ) VALUES (1, 0, 0, '0', '0', '0')
             """)
         connection.commit()
+
+    def _upgrade_v1(self, connection: sqlite3.Connection) -> None:
+        """Upgrade a matching index atomically, in bounded pages."""
+        with connection:
+            connection.execute("BEGIN IMMEDIATE")
+            if connection.execute("PRAGMA user_version").fetchone()[0] == 2:
+                return  # A concurrent opener completed the upgrade.
+            meta = dict(connection.execute("SELECT key,value FROM metadata"))
+            if meta.get("network") != self.network or meta.get(
+                "chain_id"
+            ) != str(self.chain_id):
+                raise ExplorerNetworkMismatch("Wrong index network")
+            if meta.get("schema_version") != "1":
+                raise ExplorerSchemaError("Unexpected explorer metadata")
+            connection.execute(
+                "ALTER TABLE blocks ADD COLUMN chain_bytes INTEGER "
+                "NOT NULL DEFAULT 0"
+            )
+            previous, total = -1, 0
+            while True:
+                rows = connection.execute(
+                    "SELECT height,size_bytes,transaction_count FROM blocks "
+                    "WHERE height>? ORDER BY height LIMIT 1000",
+                    (previous,),
+                ).fetchall()
+                if not rows:
+                    break
+                updates = []
+                for height, size, count in rows:
+                    if height != previous + 1 or size != serialized_bytes(
+                        1, count
+                    ):
+                        raise ExplorerSchemaError("Inconsistent block sizes")
+                    total += size
+                    updates.append((total, height))
+                    previous = height
+                connection.executemany(
+                    "UPDATE blocks SET chain_bytes=? WHERE height=?", updates
+                )
+            stats = connection.execute(
+                "SELECT block_count,transaction_count FROM chain_stats "
+                "WHERE singleton=1"
+            ).fetchone()
+            tip = connection.execute(
+                "SELECT id FROM blocks ORDER BY height DESC LIMIT 1"
+            ).fetchone()
+            if (
+                str(previous) != meta.get("indexed_height")
+                or (tip[0] if tip else "") != meta.get("indexed_block_id")
+                or not stats
+                or stats[0] != previous + 1
+                or serialized_bytes(*stats) != total
+            ):
+                raise ExplorerSchemaError("Inconsistent index progress")
+            self._set_metadata(connection, "schema_version", "2")
+            connection.execute("PRAGMA user_version = 2")
 
     def _validate_or_set_identity(
         self, connection: sqlite3.Connection
@@ -538,6 +600,9 @@ class ExplorerIndex:
                         block,
                         block_identifier,
                         address_states,
+                        prefix_bytes=serialized_bytes(
+                            block_count, transaction_count
+                        ),
                         stop_requested=stop_requested,
                     )
                     block_count += 1
@@ -582,6 +647,7 @@ class ExplorerIndex:
         block_identifier: str,
         address_states: Dict[str, _AddressState],
         *,
+        prefix_bytes: int,
         stop_requested: Optional[Callable[[], bool]] = None,
     ) -> dict:
         height = int(block.height)
@@ -610,18 +676,15 @@ class ExplorerIndex:
             if isinstance(block.bits, bytes)
             else str(block.bits)
         )
-        try:
-            size_bytes = len(block.serialize())
-        except (AttributeError, TypeError):
-            size_bytes = 118 + len(transactions) * Config.TRANSACTION_LENGTH
+        size_bytes = serialized_bytes(1, len(transactions))
 
         connection.execute(
             """
             INSERT INTO blocks(
                 height, id, prev_block_hash, miner, timestamp, bits, nonce,
-                version, transaction_count, size_bytes, total_fees,
-                total_transferred, reward
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                version, transaction_count, size_bytes, chain_bytes,
+                total_fees, total_transferred, reward
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 height,
@@ -633,7 +696,8 @@ class ExplorerIndex:
                 _non_negative_int(block.nonce, "block nonce"),
                 _non_negative_int(block.version, "block version"),
                 len(transactions),
-                _non_negative_int(size_bytes, "serialized block size"),
+                size_bytes,
+                prefix_bytes + size_bytes,
                 str(regular_fees),
                 str(transferred),
                 str(rewards),
@@ -973,6 +1037,35 @@ class ExplorerIndex:
             items.append(item)
         return {"items": items, "total": total}
 
+    @contextmanager
+    def reader(self):
+        """Independent read-only connection for the allowlisted web feed."""
+        uri = self.path.resolve().as_uri() + "?mode=ro"
+        db = sqlite3.connect(uri, uri=True, timeout=0.25)
+        try:
+            db.row_factory = sqlite3.Row
+            db.execute("PRAGMA query_only=ON")
+            db.execute("PRAGMA trusted_schema=OFF")
+            yield db
+        finally:
+            db.close()
+
+    def block_totals(self, ids: list[str]) -> dict[str, int]:
+        """Resolve only matching indexed hashes, even during a tip change."""
+        if not ids:
+            return {}
+        if len(ids) > 100:
+            raise ValueError("Too many block identifiers")
+        placeholders = ",".join("?" for _ in ids)
+        with self._connection_lock:
+            return dict(
+                self._require_connection().execute(
+                    "SELECT id,chain_bytes FROM blocks "
+                    f"WHERE id IN ({placeholders})",
+                    ids,
+                )
+            )
+
     def get_stats(self) -> dict:
         """Return exact aggregate strings and current indexed-tip status."""
 
@@ -999,6 +1092,9 @@ class ExplorerIndex:
             "indexed_height": metadata["indexed_height"],
             "indexed_block_id": metadata["indexed_block_id"],
             "blocks": int(row["block_count"]),
+            "chain_bytes": serialized_bytes(
+                row["block_count"], row["transaction_count"]
+            ),
             "transactions": int(row["transaction_count"]),
             "addresses": address_count,
             "total_fees": _decimal_text(row["total_fees"]),
@@ -1055,6 +1151,7 @@ class ExplorerIndexer:
         self.poll_interval = float(poll_interval)
         if self.poll_interval <= 0:
             raise ValueError("poll_interval must be positive")
+        self.last_success = 0
         self.last_error: Optional[BaseException] = None
         self._task: Optional[asyncio.Task] = None
         self._stop_event: Optional[asyncio.Event] = None
@@ -1079,6 +1176,7 @@ class ExplorerIndexer:
             stop_requested=self._thread_stop_event.is_set,
         )
         self.last_error = None
+        self.last_success = int(time.time())
         return indexed
 
     async def start(self) -> None:
@@ -1258,6 +1356,7 @@ def _block_row(row: sqlite3.Row) -> dict:
         "version": int(row["version"]),
         "transaction_count": int(row["transaction_count"]),
         "size_bytes": int(row["size_bytes"]),
+        "chain_bytes": int(row["chain_bytes"]),
         "total_fees": _decimal_text(row["total_fees"]),
         "total_transferred": _decimal_text(row["total_transferred"]),
         "reward": _decimal_text(row["reward"]),
